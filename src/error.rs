@@ -1,0 +1,138 @@
+//! Typed error hierarchy for `laravel-tenanted`, modeled after Rails'
+//! `ActiveRecord::Tenanted` errors and `laravel-rust`'s native `#[derive(Status)]`.
+
+use std::fmt;
+
+/// Sentinel connection name installed on `DatabaseManager` when [`crate::TenantConfig::require_tenant`]
+/// is enabled. Any accidental query (`Model::query()`, `create!(...)`, `db::table(...)`,
+/// `db::query!(...)`) executed outside a tenant scope fails closed with an unmistakable message.
+pub const NO_TENANT_CONNECTION: &str =
+    "no_active_tenant (wrap with ResolveTenantMiddleware or tenancy::run)";
+
+/// Typed tenancy errors with native `laravel-rust` HTTP status mapping.
+///
+/// Returning any variant as a `laravel::Error` (via `?`) automatically renders the appropriate
+/// HTTP status code (`400`, `404`, `409`, or `500`) in JSON or HTML responses.
+#[derive(Debug, Clone, PartialEq, Eq, laravel::errors::Status)]
+pub enum TenantedError {
+    /// Code requiring an active tenant ran outside a tenant scope (`tenancy::run` / middleware).
+    #[status(500)]
+    NoTenant,
+
+    /// A tenant HTTP request arrived without any tenant identifier (header, subdomain, or custom resolver).
+    #[status(400)]
+    MissingTenant,
+
+    /// A tenant identifier failed strict InfoSec validation (`[a-z0-9_-]`, 1..=63 chars, no traversal).
+    #[status(400)]
+    InvalidTenantId { raw: String, reason: String },
+
+    /// A tenant database does not exist and `auto_create(false)` prevented implicit provisioning.
+    #[status(404)]
+    TenantNotFound { tenant: String },
+
+    /// `tenancy::create(...)` / `tenant:create` was called for a tenant that already exists.
+    #[status(409)]
+    TenantAlreadyExists { tenant: String },
+
+    /// `TenantManager` was not registered in the container or global fallback.
+    #[status(500)]
+    NotConfigured,
+
+    /// `TenantConfig::url_template` did not include a `{tenant}` or `%{tenant}` placeholder.
+    #[status(500)]
+    InvalidUrlTemplate { template: String },
+
+    /// A tenant database migration failed.
+    #[status(500)]
+    MigrationFailed {
+        tenant: String,
+        name: String,
+        message: String,
+    },
+}
+
+impl TenantedError {
+    /// Returns `true` if `error` represents a missing active tenant — either [`TenantedError::NoTenant`]
+    /// or the fail-closed sentinel error raised by `laravel::db` when `require_tenant()` is active.
+    pub fn is_no_tenant(error: &laravel::Error) -> bool {
+        if matches!(error.downcast_ref::<Self>(), Some(Self::NoTenant)) {
+            return true;
+        }
+        error.to_string().contains(NO_TENANT_CONNECTION)
+    }
+}
+
+impl fmt::Display for TenantedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoTenant => write!(
+                f,
+                "no active tenant in scope — wrap with ResolveTenantMiddleware or tenancy::run(...)"
+            ),
+            Self::MissingTenant => write!(
+                f,
+                "missing tenant identifier (set X-Tenant-ID header or tenant subdomain)"
+            ),
+            Self::InvalidTenantId { raw, reason } => {
+                write!(f, "invalid tenant_id {raw:?}: {reason}")
+            }
+            Self::TenantNotFound { tenant } => {
+                write!(f, "tenant `{tenant}` does not exist")
+            }
+            Self::TenantAlreadyExists { tenant } => {
+                write!(f, "tenant `{tenant}` already exists")
+            }
+            Self::NotConfigured => write!(
+                f,
+                "TenantManager is not registered — add TenantedServiceProvider to Application::configure() or call set_global_manager(...)"
+            ),
+            Self::InvalidUrlTemplate { template } => write!(
+                f,
+                "TenantConfig::url_template {template:?} must contain `{{tenant}}` (or `%{{tenant}}`) placeholder"
+            ),
+            Self::MigrationFailed {
+                tenant,
+                name,
+                message,
+            } => write!(
+                f,
+                "migration `{name}` failed for tenant `{tenant}`: {message}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TenantedError {}
+
+/// Strict InfoSec tenant identifier validation:
+/// - `1..=63` characters
+/// - ASCII lowercase alphanumeric, `-`, or `_`, starting with alphanumeric
+/// - Blocks path traversal (`..`, `/`, `\`), whitespace, null bytes, and control characters.
+pub fn sanitize_tenant_id(raw: &str) -> Result<String, TenantedError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 63 {
+        return Err(TenantedError::InvalidTenantId {
+            raw: raw.to_owned(),
+            reason: "must be 1..=63 characters".into(),
+        });
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let bytes = lowered.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(TenantedError::InvalidTenantId {
+            raw: raw.to_owned(),
+            reason: "must start with ASCII alphanumeric".into(),
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(TenantedError::InvalidTenantId {
+            raw: raw.to_owned(),
+            reason: "only [a-z0-9_-] allowed (no slashes, dots, or spaces)".into(),
+        });
+    }
+    Ok(lowered)
+}

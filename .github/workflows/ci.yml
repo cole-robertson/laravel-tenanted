@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Test, Clippy, Docs & Features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
+
+      - name: Postgres-only feature build (no SQLite)
+        run: cargo check --no-default-features --features postgres
+
+      - name: Integration tests (release)
+        run: cargo test --release --lib --tests
+
+      - name: Example build (saas)
+        run: cargo check --example saas
+
+      - name: Package dry-run
+        run: cargo package --no-verify

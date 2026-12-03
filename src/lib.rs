@@ -1,0 +1,278 @@
+//! Storage-agnostic **database-per-tenant** support for `laravel-rust` — the idiomatic Rust
+//! equivalent of Rails' `activerecord-tenanted`, with **zero dependency on LiteVault**!
+//!
+//! Built natively on `laravel::db::DatabaseManager`, `DatabaseManager::using_connection`,
+//! `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::event`,
+//! `laravel::errors::Status`, and Artisan commands so **completely vanilla `laravel-rust` code**
+//! (`#[model]`, `create!(...)`, `db::table(...)`, `db::query!(...)`, `db::transaction(...)`,
+//! route model binding, queues, cache, and logs) is **100% automatically tenant-scoped** across:
+//! - **Plain local SQLite** (`sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`),
+//! - **Postgres / MySQL** (`postgres://user:pass@host/tenant_{tenant}`), or
+//! - **LiteVault S3/R2 SQLite VFS** (`laravel_rust_litevault::tenanted_database_url("tenants/{tenant}/main")`).
+//!
+//! # Quick Start
+//! ```rust,ignore
+//! use laravel_tenanted::{TenantConfig, TenantedServiceProvider};
+//!
+//! // 1. Register once in Application::configure():
+//! let config = TenantConfig::new("sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc")
+//!     .require_tenant() // fail-closed: errors if any query runs outside a tenant scope!
+//!     .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
+//!         Box::pin(async move {
+//!             tx.schema().create("invoices", |table| {
+//!                 table.id();
+//!                 table.string("label");
+//!                 table.big_integer("cents");
+//!             }).await
+//!         })
+//!     });
+//!
+//! // .with_providers(|p| p.add(TenantedServiceProvider::new(config).resolve_from_subdomain("myapp.com")))
+//!
+//! // 2. Inside ANY controller, job, or `tenancy::run("acme", ...)`:
+//! //    Write 100% normal laravel-rust Models, Queries, Cache, and Queue code!
+//! let invoice = create!(Invoice { label: "INV-1", cents: 5000 }).await?;
+//! let all: Vec<Invoice> = Invoice::query().get().await?;
+//! ```
+
+pub mod cache;
+pub mod commands;
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod extract;
+pub mod manager;
+pub mod middleware;
+pub mod provider;
+pub mod queue;
+pub mod testing;
+
+use std::future::Future;
+use std::sync::Arc;
+
+use laravel::db::{AnyConnection, Builder};
+
+pub use cache::{TenantedCache, TenantedCacheSettings, TenantedCacheStore};
+pub use commands::{
+    TenantCreateCommand, TenantDeleteCommand, TenantEvictCommand, TenantListCommand,
+    TenantMigrateCommand,
+};
+pub use config::{
+    IntoTenantMigration, MigrationFn, MigrationFuture, TenantConfig, TenantDeleteFn,
+    TenantExistsFn, TenantListerFn, TenantMigration, TenantPoolStats,
+};
+pub use error::{NO_TENANT_CONNECTION, TenantedError, sanitize_tenant_id};
+pub use events::{
+    TenantCreated, TenantDeleted, TenantEntered, TenantEvicted, TenantExited, TenantMigrated,
+};
+pub use extract::Tenant;
+pub use manager::{TenantManager, global_manager, set_global_manager};
+pub use middleware::{RequestTenantResolver, ResolveTenantMiddleware};
+pub use provider::TenantedServiceProvider;
+pub use queue::TenantQueueMiddleware;
+
+/// Resolve the active [`TenantManager`] from the current `laravel::Application` container (or
+/// fallback global manager).
+pub async fn manager() -> laravel::Result<Arc<TenantManager>> {
+    Ok(manager::resolve_manager().await?)
+}
+
+/// Return the validated tenant ID active in the current scope (or `None` when outside a tenant
+/// scope or inside [`landlord`]).
+pub fn current() -> Option<String> {
+    manager::active_tenant("tenant")
+}
+
+/// Backwards-compatible alias for [`current`].
+pub fn current_tenant() -> Option<String> {
+    current()
+}
+
+/// Return `true` when code is executing inside an active tenant scope.
+pub fn is_active() -> bool {
+    current().is_some()
+}
+
+/// Return the currently active tenant ID, or fail with [`TenantedError::NoTenant`].
+pub fn require() -> laravel::Result<String> {
+    current().ok_or_else(|| TenantedError::NoTenant.into())
+}
+
+/// Return the currently active tenant ID as a typed `Result<String, TenantedError>`.
+pub fn id() -> Result<String, TenantedError> {
+    current().ok_or(TenantedError::NoTenant)
+}
+
+/// Return the `DatabaseManager` connection name for the active tenant (e.g. `"tenant_acme"`).
+pub fn connection_name() -> Option<String> {
+    let tid = current()?;
+    let prefix = global_manager()
+        .map(|m| m.config.connection_prefix.clone())
+        .unwrap_or_else(|| "tenant_".into());
+    Some(format!("{prefix}{tid}"))
+}
+
+/// Backwards-compatible alias for [`connection_name`].
+pub fn current_connection_name() -> Option<String> {
+    connection_name()
+}
+
+/// Run an async block strictly scoped to one validated tenant — exact Rust equivalent of
+/// Rails' `ApplicationRecord.with_tenant("acme") { ... }`.
+///
+/// Inside `fut`, `laravel::db::using_connection`, `laravel::context`, and lifecycle events are
+/// all automatically configured so vanilla `Model::query()`, `create!(...)`, `db::table(...)`,
+/// `db::query!(...)`, `db::transaction(...)`, `laravel::cache`, and `laravel::queue` all target
+/// `tenant_id`.
+pub async fn run<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    match manager::resolve_manager().await {
+        Ok(mgr) => mgr.run(tenant_id, fut).await,
+        Err(_) => {
+            // Allow lightweight unit tests calling `run` / `with_tenant` without a booted manager.
+            let clean = sanitize_tenant_id(tenant_id)?;
+            manager::CURRENT_TENANT.scope(Some(clean), fut).await
+        }
+    }
+}
+
+/// Alias for [`run`] matching Rails' `with_tenant`.
+pub async fn with_tenant<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    run(tenant_id, fut).await
+}
+
+/// Alias for [`run`] matching `laravel::db::using_connection`.
+pub async fn using_tenant<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    run(tenant_id, fut).await
+}
+
+/// Temporarily execute `fut` outside any tenant scope on the central (shared) database —
+/// exact sibling of `laravel::model::without_events` and Rails' `without_tenant`.
+/// Restores the surrounding tenant scope cleanly on exit.
+pub async fn without_tenant<F, T>(fut: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    let mgr = manager::resolve_manager().await?;
+    mgr.without_tenant(fut).await
+}
+
+/// Alias for [`without_tenant`] familiar to `stancl/tenancy` users.
+pub async fn central<F, T>(fut: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    without_tenant(fut).await
+}
+
+/// Alias for [`without_tenant`] familiar to `spatie/laravel-multitenancy` users.
+pub async fn landlord<F, T>(fut: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    without_tenant(fut).await
+}
+
+/// Obtain the native `laravel::db::AnyConnection` for the currently active tenant (or fail with
+/// [`TenantedError::NoTenant`]).
+pub async fn connection() -> laravel::Result<AnyConnection> {
+    let mgr = manager::resolve_manager().await?;
+    let tid = manager::active_tenant(&mgr.config.context_key).ok_or(TenantedError::NoTenant)?;
+    mgr.connection(&tid).await
+}
+
+/// Start a native `laravel::db::Builder` scoped to the currently active tenant's database.
+pub async fn table(name: impl Into<String>) -> laravel::Result<Builder> {
+    let conn = connection().await?;
+    Ok(conn.table(name.into()))
+}
+
+/// Return a tenant-scoped cache wrapper around the application's default cache store.
+/// Fails closed with [`TenantedError::NoTenant`] if no tenant is active.
+pub fn cache() -> laravel::Result<TenantedCache> {
+    let repo = laravel::cache::manager().default_store()?;
+    TenantedCache::for_current(repo, "tenant")
+}
+
+/// Return a tenant-scoped cache wrapper around a named `laravel::cache` store (e.g. `"redis"`).
+pub fn cache_store(store_name: &str) -> laravel::Result<TenantedCache> {
+    let repo = laravel::cache::store(store_name)?;
+    TenantedCache::for_current(repo, "tenant")
+}
+
+/// Explicitly provision and migrate a new tenant database.
+pub async fn create(tenant_id: &str) -> laravel::Result<AnyConnection> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.create(tenant_id).await
+}
+
+/// Check whether `tenant_id` already exists.
+pub async fn exists(tenant_id: &str) -> laravel::Result<bool> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.exists(tenant_id)
+}
+
+/// Run pending migrations on `tenant_id`.
+pub async fn migrate(tenant_id: &str) -> laravel::Result<Vec<String>> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.migrate(tenant_id).await
+}
+
+/// List all discovered and currently open tenants.
+pub async fn list() -> laravel::Result<Vec<String>> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.list_tenants()
+}
+
+/// Evict one tenant's connection pool from the LRU cache.
+pub async fn evict(tenant_id: &str) -> laravel::Result<()> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.evict(tenant_id)
+}
+
+/// Evict and permanently delete a tenant database.
+pub async fn delete(tenant_id: &str) -> laravel::Result<()> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.delete(tenant_id).await
+}
+
+/// Iterate across all discovered tenants (or an explicit list via `for_each_in`), executing `f`
+/// inside [`run`] for each tenant.
+pub async fn for_each<F, Fut>(mut f: F) -> laravel::Result<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = laravel::Result<()>>,
+{
+    let mgr = manager::resolve_manager().await?;
+    let tenants = mgr.list_tenants()?;
+    for tid in tenants {
+        let tid_for_cb = tid.clone();
+        mgr.run(&tid, f(tid_for_cb)).await?;
+    }
+    Ok(())
+}
+
+/// Iterate across an explicit list of tenant IDs, executing `f` inside [`run`] for each.
+pub async fn for_each_in<I, S, F, Fut>(tenants: I, mut f: F) -> laravel::Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = laravel::Result<()>>,
+{
+    let mgr = manager::resolve_manager().await?;
+    for raw in tenants {
+        let clean = sanitize_tenant_id(raw.as_ref())?;
+        let tid_for_cb = clean.clone();
+        mgr.run(&clean, f(tid_for_cb)).await?;
+    }
+    Ok(())
+}

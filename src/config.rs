@@ -1,0 +1,304 @@
+//! Configuration, schema/SQL migration definitions, and pool statistics for `laravel-tenanted`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use laravel::db::AnyTransaction;
+use serde::Serialize;
+
+use crate::error::{TenantedError, sanitize_tenant_id};
+
+/// Boxed future returned by a transactional tenant migration closure.
+pub type MigrationFuture<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
+
+/// Transactional migration callback taking `&mut laravel::db::AnyTransaction<'_>` so you can use
+/// `tx.schema().create(...)`, `tx.schema().table(...)`, or `tx.query(...)` with full Laravel
+/// schema blueprints.
+pub type MigrationFn =
+    Arc<dyn for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync>;
+
+/// Custom hook that lists all provisioned tenant IDs (for `tenant:list` and `tenant:migrate --all`).
+pub type TenantListerFn = Arc<dyn Fn() -> laravel::Result<Vec<String>> + Send + Sync>;
+
+/// Custom hook that checks whether a tenant database already exists (used when `auto_create(false)`).
+pub type TenantExistsFn = Arc<dyn Fn(&str) -> laravel::Result<bool> + Send + Sync>;
+
+/// Custom hook that deletes a tenant's backing database (e.g., `DROP DATABASE` or `litevault shred`).
+pub type TenantDeleteFn = Arc<dyn Fn(&str) -> laravel::Result<()> + Send + Sync>;
+
+/// One ordered migration applied idempotently to each tenant database and recorded in its
+/// standard `migrations` table (`id`, `migration`, `batch`).
+#[derive(Clone)]
+pub struct TenantMigration {
+    pub name: String,
+    pub(crate) kind: MigrationKind,
+}
+
+#[derive(Clone)]
+pub(crate) enum MigrationKind {
+    Sql(&'static str),
+    Transaction(MigrationFn),
+}
+
+impl TenantMigration {
+    /// Create a named migration backed by a compile-time-verified SQL statement (`&'static str`).
+    pub fn sql(name: impl Into<String>, sql: &'static str) -> Self {
+        Self {
+            name: name.into(),
+            kind: MigrationKind::Sql(sql),
+        }
+    }
+
+    /// Create a named migration backed by a transactional `laravel::db::AnyTransaction` closure —
+    /// ideal for using native `tx.schema().create("invoices", |table| { ... }).await` blueprints.
+    ///
+    /// ```rust,ignore
+    /// TenantMigration::schema("2026_01_01_000001_create_invoices_table", |tx| {
+    ///     Box::pin(async move {
+    ///         tx.schema().create("invoices", |table| {
+    ///             table.id();
+    ///             table.string("label");
+    ///             table.big_integer("cents");
+    ///             table.timestamps();
+    ///         }).await
+    ///     })
+    /// })
+    /// ```
+    pub fn schema<F>(name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
+    {
+        Self {
+            name: name.into(),
+            kind: MigrationKind::Transaction(Arc::new(f)),
+        }
+    }
+}
+
+/// Ergonomic conversion so `.migration(...)` accepts either a [`TenantMigration`] (named schema or
+/// SQL migration) or a plain `&'static str` SQL statement.
+pub trait IntoTenantMigration {
+    fn into_tenant_migration(self, index: usize) -> TenantMigration;
+}
+
+impl IntoTenantMigration for TenantMigration {
+    fn into_tenant_migration(self, _index: usize) -> TenantMigration {
+        self
+    }
+}
+
+impl IntoTenantMigration for &'static str {
+    fn into_tenant_migration(self, index: usize) -> TenantMigration {
+        TenantMigration::sql(format!("tenanted_{:04}", index + 1), self)
+    }
+}
+
+/// Configuration for [`crate::TenantManager`] — completely storage-agnostic!
+#[derive(Clone)]
+pub struct TenantConfig {
+    /// Database URL template containing `{tenant}` (or `%{tenant}`), e.g.:
+    /// - Plain SQLite: `"sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc"`
+    /// - LiteVault VFS: `laravel_rust_litevault::tenanted_database_url("tenants/{tenant}/main")`
+    /// - Postgres: `"postgres://user:pass@localhost/tenant_{tenant}"`
+    pub url_template: String,
+    /// Prefix for dynamic `DatabaseManager` connection names (default `"tenant_"` -> `"tenant_acme"`).
+    pub connection_prefix: String,
+    /// Optional explicit landlord (central) connection name used by `tenancy::landlord(...)`.
+    /// When `None`, `TenantManager` captures the app's original default connection name at boot.
+    pub landlord_connection: Option<String>,
+    /// When `true`, `TenantManager` sets the default database connection to a fail-closed sentinel
+    /// so any accidental query (`Model::query()`, `create!(...)`, `db::table(...)`) outside a
+    /// tenant scope immediately errors instead of silently touching the landlord database.
+    pub require_tenant: bool,
+    /// When `true` (default), entering an unprovisioned tenant creates and migrates its database
+    /// lazily on first access. When `false`, entering a non-existent tenant returns
+    /// [`TenantedError::TenantNotFound`] until explicitly provisioned via `tenancy::create(...)`.
+    pub auto_create: bool,
+    /// Key written to `laravel::context` inside a tenant scope (default `"tenant"`).
+    /// Automatically attaches `tenant=<id>` to structured logs and propagates to `laravel::queue` jobs.
+    pub context_key: String,
+    /// Maximum tenant connection pools kept open simultaneously (LRU evicted cleanly via `manager.purge`).
+    pub max_open_tenants: usize,
+    /// Maximum sqlx pool connections per open tenant (default `4`).
+    pub max_connections_per_tenant: u32,
+    /// Optional SQL statements run on every newly opened tenant connection (e.g. SQLite PRAGMAs).
+    /// When empty, sane SQLite defaults are applied automatically for `sqlite://` URLs.
+    pub init_sql: Vec<&'static str>,
+    /// Ordered migrations applied idempotently once per tenant (recorded in `migrations` table).
+    pub migrations: Vec<TenantMigration>,
+    /// Automatically create missing parent directories for local `sqlite://` file paths (default `true`).
+    pub create_local_dirs: bool,
+    /// Optional custom tenant lister for `tenant:list` / `tenant:migrate --all` (falls back to
+    /// scanning local SQLite directories + currently open tenants).
+    pub(crate) lister: Option<TenantListerFn>,
+    /// Optional custom existence checker for `exists(...)` / `auto_create(false)`.
+    pub(crate) exists_fn: Option<TenantExistsFn>,
+    /// Optional custom deleter for `delete(...)` / `tenant:delete` (defaults to removing local SQLite files).
+    pub(crate) delete_fn: Option<TenantDeleteFn>,
+}
+
+impl TenantConfig {
+    pub fn new(url_template: impl Into<String>) -> Self {
+        Self {
+            url_template: url_template.into(),
+            connection_prefix: "tenant_".into(),
+            landlord_connection: None,
+            require_tenant: false,
+            auto_create: true,
+            context_key: "tenant".into(),
+            max_open_tenants: 64,
+            max_connections_per_tenant: 4,
+            init_sql: Vec::new(),
+            migrations: Vec::new(),
+            create_local_dirs: true,
+            lister: None,
+            exists_fn: None,
+            delete_fn: None,
+        }
+    }
+
+    pub fn connection_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.connection_prefix = prefix.into();
+        self
+    }
+
+    /// Set the central (shared / non-tenanted) connection name used by [`crate::without_tenant`].
+    pub fn central_connection(mut self, name: impl Into<String>) -> Self {
+        self.landlord_connection = Some(name.into());
+        self
+    }
+
+    /// Alias for [`Self::central_connection`] familiar to `spatie/laravel-multitenancy` users.
+    pub fn landlord_connection(self, name: impl Into<String>) -> Self {
+        self.central_connection(name)
+    }
+
+    /// Enable fail-closed mode (equivalent to Rails' `ActiveRecord::Tenanted::NoTenantError`).
+    ///
+    /// Any query executed outside `tenancy::run(...)`, `ResolveTenantMiddleware`, or
+    /// `tenancy::landlord(...)` fails immediately instead of silently writing to the default DB.
+    /// Models marked `#[model(connection = "landlord")]` continue working everywhere.
+    pub fn require_tenant(mut self) -> Self {
+        self.require_tenant = true;
+        self
+    }
+
+    /// Control whether entering an unknown tenant lazily creates its database (default `true`).
+    /// Set to `false` to reject unknown tenants with `404` ([`TenantedError::TenantNotFound`]).
+    pub fn auto_create(mut self, enabled: bool) -> Self {
+        self.auto_create = enabled;
+        self
+    }
+
+    /// Customize the `laravel::context` key used for structured logs and queue job propagation
+    /// (default `"tenant"`).
+    pub fn context_key(mut self, key: impl Into<String>) -> Self {
+        self.context_key = key.into();
+        self
+    }
+
+    pub fn max_open_tenants(mut self, max: usize) -> Self {
+        self.max_open_tenants = max.max(1);
+        self
+    }
+
+    pub fn max_connections_per_tenant(mut self, max: u32) -> Self {
+        self.max_connections_per_tenant = max.max(1);
+        self
+    }
+
+    pub fn init_sql(mut self, sql: &'static str) -> Self {
+        self.init_sql.push(sql);
+        self
+    }
+
+    /// Add one ordered tenant migration — accepts either a [`TenantMigration`] (schema blueprint
+    /// or named SQL) or a raw SQL string (`&'static str` / `String`).
+    pub fn migration(mut self, migration: impl IntoTenantMigration) -> Self {
+        let idx = self.migrations.len();
+        self.migrations.push(migration.into_tenant_migration(idx));
+        self
+    }
+
+    /// Add a named migration using a native `laravel::db::AnyTransaction` schema blueprint closure.
+    pub fn schema_migration<F>(mut self, name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
+    {
+        self.migrations.push(TenantMigration::schema(name, f));
+        self
+    }
+
+    /// Add a named raw SQL migration (`&'static str` for compile-time `SqlSafeStr` safety).
+    pub fn sql_migration(mut self, name: impl Into<String>, sql: &'static str) -> Self {
+        self.migrations.push(TenantMigration::sql(name, sql));
+        self
+    }
+
+    /// Add multiple ordered migrations.
+    pub fn migrations<I, M>(mut self, list: I) -> Self
+    where
+        I: IntoIterator<Item = M>,
+        M: IntoTenantMigration,
+    {
+        for item in list {
+            let idx = self.migrations.len();
+            self.migrations.push(item.into_tenant_migration(idx));
+        }
+        self
+    }
+
+    /// Provide a custom tenant discovery closure for `tenant:list` and `tenant:migrate --all`
+    /// (e.g., querying your landlord `tenants` table or listing S3 prefixes).
+    pub fn discover_tenants<F>(mut self, lister: F) -> Self
+    where
+        F: Fn() -> laravel::Result<Vec<String>> + Send + Sync + 'static,
+    {
+        self.lister = Some(Arc::new(lister));
+        self
+    }
+
+    /// Provide a custom tenant existence check (used by `exists(...)` and `auto_create(false)`).
+    pub fn check_exists<F>(mut self, exists: F) -> Self
+    where
+        F: Fn(&str) -> laravel::Result<bool> + Send + Sync + 'static,
+    {
+        self.exists_fn = Some(Arc::new(exists));
+        self
+    }
+
+    /// Provide a custom deletion hook for `delete(...)` / `tenant:delete` (e.g., `DROP DATABASE`
+    /// on Postgres/MySQL or `litevault shred` on S3/R2). Local SQLite databases are deleted
+    /// automatically (including `-wal` and `-shm` sidecar files) when unset.
+    pub fn on_delete<F>(mut self, deleter: F) -> Self
+    where
+        F: Fn(&str) -> laravel::Result<()> + Send + Sync + 'static,
+    {
+        self.delete_fn = Some(Arc::new(deleter));
+        self
+    }
+
+    /// Render the concrete database URL for a validated `tenant_id`.
+    pub fn render_url(&self, tenant_id: &str) -> Result<String, TenantedError> {
+        let clean = sanitize_tenant_id(tenant_id)?;
+        if !self.url_template.contains("{tenant}") && !self.url_template.contains("%{tenant}") {
+            return Err(TenantedError::InvalidUrlTemplate {
+                template: self.url_template.clone(),
+            });
+        }
+        Ok(self
+            .url_template
+            .replace("%{tenant}", &clean)
+            .replace("{tenant}", &clean))
+    }
+}
+
+/// Live connection-pool statistics for observability & `tenant:list`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TenantPoolStats {
+    pub open_tenants: usize,
+    pub max_open_tenants: usize,
+    pub total_evictions: u64,
+    pub active_tenant_ids: Vec<String>,
+}
