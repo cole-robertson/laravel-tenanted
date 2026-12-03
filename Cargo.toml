@@ -11,7 +11,7 @@ repository = "https://github.com/cole-robertson/laravel-tenanted"
 documentation = "https://docs.rs/laravel-tenanted"
 keywords = ["laravel", "multitenancy", "tenancy", "sqlite", "database"]
 categories = ["database", "web-programming"]
-exclude = [".github", "rust-toolchain.toml"]
+exclude = [".github", "rust-toolchain.toml", "examples/deployable-saas"]
 
 [package.metadata.docs.rs]
 features = ["sqlite"]

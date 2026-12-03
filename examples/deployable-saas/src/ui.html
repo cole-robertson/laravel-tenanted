@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Laravel Tenanted — Live Multi-Tenant SaaS Starter</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #131823;
+      --surface-2: #1a2130;
+      --border: #252f42;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #f53003;
+      --accent-soft: rgba(245, 48, 3, 0.14);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(180deg, #121722 0%, var(--bg) 100%);
+      padding: 24px 20px;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    .top {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .badge {
+      background: var(--accent-soft); color: #ff6b47; border: 1px solid rgba(245,48,3,0.35);
+      padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; font-family: var(--mono);
+    }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
+    main { padding: 24px 20px 64px; }
+    .grid { display: grid; grid-template-columns: 310px 1fr; gap: 20px; align-items: start; }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 18px; margin-bottom: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+    }
+    .tenant-list { display: flex; flex-direction: column; gap: 8px; }
+    .tenant-btn {
+      display: flex; align-items: center; justify-content: space-between;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+      padding: 10px 12px; border-radius: 8px; cursor: pointer; font-family: var(--mono); font-size: 13px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .tenant-btn:hover { border-color: #46587a; }
+    .tenant-btn.active { border-color: var(--accent); background: var(--accent-soft); }
+    .pill {
+      font-size: 11px; padding: 2px 7px; border-radius: 999px; font-family: var(--mono);
+      background: rgba(255,255,255,0.06); color: var(--muted);
+    }
+    .pill.open { background: rgba(34,197,94,0.15); color: var(--ok); }
+    .row { display: flex; gap: 8px; margin-top: 10px; }
+    input {
+      background: #0d121b; border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 9px 11px; font-size: 13px; width: 100%; font-family: var(--sans);
+    }
+    input:focus { outline: none; border-color: var(--accent); }
+    button.btn {
+      background: var(--accent); color: white; border: none; border-radius: 8px;
+      padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    button.btn:hover { filter: brightness(1.08); }
+    button.secondary {
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+    }
+    button.secondary:hover { border-color: #4f6387; }
+    button.danger {
+      background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.35); color: #f87171;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    td.mono { font-family: var(--mono); }
+    .output {
+      background: #090c11; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; font-family: var(--mono); font-size: 12px; color: #b7c7e2;
+      white-space: pre-wrap; max-height: 220px; overflow: auto; margin-top: 10px;
+    }
+    .events { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
+    .ev {
+      display: flex; gap: 8px; font-family: var(--mono); font-size: 12px;
+      padding: 6px 8px; border-radius: 6px; background: var(--surface-2);
+    }
+    .ev .k { color: #ff6b47; font-weight: 600; min-width: 120px; }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 680px) { .two { grid-template-columns: 1fr; } }
+    .status-ok { color: var(--ok); }
+    .status-err { color: var(--err); }
+    a { color: #ff6b47; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <div>
+        <div class="brand">
+          <h1>Laravel Tenanted</h1>
+          <span class="badge">laravel-tenanted 0.1</span>
+        </div>
+        <div class="sub">Live database-per-tenant <code>laravel-rust</code> starter — physical SQLite per tenant, fail-closed models, per-tenant validation, cache &amp; queue isolation.</div>
+      </div>
+      <div style="display:flex; gap:10px; align-items:center; font-size:13px;">
+        <a href="https://crates.io/crates/laravel-tenanted" target="_blank">crates.io</a>
+        <span style="color:var(--border)">·</span>
+        <a href="https://docs.rs/laravel-tenanted" target="_blank">docs.rs</a>
+        <span style="color:var(--border)">·</span>
+        <a href="https://github.com/cole-robertson/laravel-tenanted" target="_blank">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap grid">
+    <!-- Sidebar: Tenants + Central Plans + Pool Stats -->
+    <div>
+      <div class="card">
+        <h2>Tenants <span id="poolBadge" class="pill">0/64 open</span></h2>
+        <div id="tenantList" class="tenant-list"></div>
+        <div class="row">
+          <input id="newTenant" placeholder="e.g. stark" />
+          <button class="btn" onclick="createTenant()">Create</button>
+        </div>
+        <div class="row">
+          <button class="btn danger" style="width:100%" onclick="deleteActiveTenant()">Delete Active Tenant</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Central DB (BillingPlan)</h2>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+          <code>#[model(connection = "central")]</code> — shared across all tenants.
+        </div>
+        <table>
+          <thead><tr><th>Plan</th><th>Price</th></tr></thead>
+          <tbody id="plansBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Live Lifecycle Events</h2>
+        <div id="eventsList" class="events"></div>
+      </div>
+    </div>
+
+    <!-- Main Workspace -->
+    <div>
+      <div class="card">
+        <h2>
+          Active Tenant Workspace
+          <span id="activeTenantBadge" class="badge">acme</span>
+        </h2>
+        <div class="row" style="margin-top:0">
+          <input id="invLabel" placeholder="Invoice label (e.g. INV-001 — unique per tenant!)" />
+          <input id="invCents" type="number" placeholder="Cents (e.g. 5000)" style="max-width:150px" value="5000" />
+          <button class="btn" onclick="createInvoice()">Add Invoice</button>
+        </div>
+        <table style="margin-top:12px">
+          <thead><tr><th>ID</th><th>Label</th><th>Amount</th><th>Receipt Job</th><th>Action</th></tr></thead>
+          <tbody id="invoicesBody"></tbody>
+        </table>
+      </div>
+
+      <div class="two">
+        <div class="card">
+          <h2>Tenant-Scoped Cache</h2>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+            Uses native <code>CACHE_STORE=tenanted</code> (<code>tenant:{id}:workspace_banner</code>).
+          </div>
+          <div class="row">
+            <input id="cacheInput" placeholder="Tenant banner message..." />
+            <button class="btn" onclick="saveCache()">Save</button>
+          </div>
+          <div id="cacheStatus" class="output">Loading...</div>
+        </div>
+
+        <div class="card">
+          <h2>Isolation &amp; Fail-Closed Proofs</h2>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">
+            Prove cross-tenant isolation &amp; fail-closed guards live against the API:
+          </div>
+          <div class="row" style="margin-top:0; flex-wrap:wrap">
+            <button class="btn secondary" onclick="testFailClosed()">Test Fail-Closed (No Tenant)</button>
+            <button class="btn secondary" onclick="testIdor()">Test Cross-Tenant IDOR</button>
+            <button class="btn secondary" onclick="testInvalidSlug()">Test ../ Path Traversal</button>
+          </div>
+          <div id="proofOutput" class="output">Click a button above to run a live proof...</div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    let activeTenant = 'acme';
+    let overview = null;
+
+    async function api(path, opts = {}, tenant = activeTenant) {
+      const headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
+      if (tenant) headers['X-Tenant-ID'] = tenant;
+      if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+      const res = await fetch(path, { ...opts, headers });
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch {}
+      return { status: res.status, ok: res.ok, json, text };
+    }
+
+    async function refreshAll() {
+      const ov = await api('/api/overview', {}, null);
+      if (!ov.ok) return;
+      overview = ov.json;
+
+      if (overview.tenants.length && !overview.tenants.includes(activeTenant)) {
+        activeTenant = overview.tenants[0];
+      }
+
+      document.getElementById('poolBadge').textContent =
+        `${overview.pool.open_tenants}/${overview.pool.max_open_tenants} open (${overview.pool.total_evictions} evict)`;
+      document.getElementById('activeTenantBadge').textContent = activeTenant || 'none';
+
+      const tList = document.getElementById('tenantList');
+      tList.innerHTML = overview.tenants.map(t => {
+        const isOpen = overview.pool.active_tenant_ids.includes(t);
+        const cls = t === activeTenant ? 'tenant-btn active' : 'tenant-btn';
+        return `<button class="${cls}" onclick="selectTenant('${t}')">
+          <span>${t}</span>
+          <span class="pill ${isOpen ? 'open' : ''}">${isOpen ? 'open' : 'idle'}</span>
+        </button>`;
+      }).join('');
+
+      document.getElementById('plansBody').innerHTML = overview.central_plans.map(p =>
+        `<tr><td>${p.name}</td><td class="mono">$${(p.price_cents/100).toFixed(2)}/mo</td></tr>`
+      ).join('');
+
+      document.getElementById('eventsList').innerHTML = overview.events.map(e =>
+        `<div class="ev"><span class="k">${e.kind}</span><span>${e.detail}</span></div>`
+      ).join('');
+
+      if (activeTenant) {
+        await refreshTenantData();
+      }
+    }
+
+    async function refreshTenantData() {
+      const inv = await api('/api/invoices');
+      const body = document.getElementById('invoicesBody');
+      if (inv.ok && inv.json.invoices.length) {
+        body.innerHTML = inv.json.invoices.map(i => `
+          <tr>
+            <td class="mono">#${i.id}</td>
+            <td class="mono">${i.label}</td>
+            <td class="mono">$${(i.cents/100).toFixed(2)}</td>
+            <td>${i.receipt_sent ? '<span class="status-ok">sent via Job ✓</span>' : '<span style="color:var(--muted)">pending</span>'}</td>
+            <td><button class="btn secondary" style="padding:5px 10px;font-size:12px" onclick="dispatchReceipt(${i.id})">Dispatch Job</button></td>
+          </tr>`).join('');
+      } else {
+        body.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">No invoices yet in <code>${activeTenant}</code>'s database.</td></tr>`;
+      }
+
+      const c = await api('/api/cache');
+      document.getElementById('cacheStatus').textContent = c.ok
+        ? `tenant:${activeTenant}:workspace_banner = ${JSON.stringify(c.json.value)}`
+        : `HTTP ${c.status}: ${c.text}`;
+    }
+
+    async function selectTenant(t) {
+      activeTenant = t;
+      await refreshAll();
+    }
+
+    async function createTenant() {
+      const el = document.getElementById('newTenant');
+      const slug = el.value.trim();
+      if (!slug) return;
+      const r = await api('/api/tenants', { method: 'POST', body: JSON.stringify({ tenant: slug }) }, null);
+      document.getElementById('proofOutput').textContent = `POST /api/tenants -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+      if (r.ok) {
+        el.value = '';
+        activeTenant = r.json.created;
+        await refreshAll();
+      }
+    }
+
+    async function deleteActiveTenant() {
+      if (!activeTenant) return;
+      const r = await api(`/api/tenants/${encodeURIComponent(activeTenant)}`, { method: 'DELETE' }, null);
+      document.getElementById('proofOutput').textContent = `DELETE /api/tenants/${activeTenant} -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+      await refreshAll();
+    }
+
+    async function createInvoice() {
+      const label = document.getElementById('invLabel').value.trim();
+      const cents = parseInt(document.getElementById('invCents').value, 10) || 0;
+      const r = await api('/api/invoices', { method: 'POST', body: JSON.stringify({ label, cents }) });
+      document.getElementById('proofOutput').textContent =
+        `POST /api/invoices (X-Tenant-ID: ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+      if (r.ok) document.getElementById('invLabel').value = '';
+      await refreshAll();
+    }
+
+    async function dispatchReceipt(id) {
+      const r = await api(`/api/invoices/${id}/receipt`, { method: 'POST' });
+      document.getElementById('proofOutput').textContent =
+        `POST /api/invoices/${id}/receipt (X-Tenant-ID: ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+      await refreshAll();
+    }
+
+    async function saveCache() {
+      const value = document.getElementById('cacheInput').value;
+      const r = await api('/api/cache', { method: 'POST', body: JSON.stringify({ value }) });
+      document.getElementById('proofOutput').textContent =
+        `POST /api/cache (X-Tenant-ID: ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+      await refreshAll();
+    }
+
+    async function testFailClosed() {
+      const r = await api('/api/fail-closed-check', {}, null);
+      document.getElementById('proofOutput').textContent =
+        `GET /api/fail-closed-check (NO tenant header!) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+    }
+
+    async function testIdor() {
+      const r = await api('/api/invoices/999', {}, activeTenant);
+      document.getElementById('proofOutput').textContent =
+        `GET /api/invoices/999 (Route Model Binding in ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+    }
+
+    async function testInvalidSlug() {
+      const r = await api('/api/invoices', {}, '../etc/passwd');
+      document.getElementById('proofOutput').textContent =
+        `GET /api/invoices (X-Tenant-ID: ../etc/passwd) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

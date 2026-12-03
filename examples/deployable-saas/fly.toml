@@ -1,0 +1,31 @@
+app = "laravel-tenanted-saas"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  APP_ENV = "production"
+  APP_URL = "https://laravel-tenanted-saas.fly.dev"
+  CENTRAL_DATABASE_URL = "sqlite:///data/central.sqlite3?mode=rwc"
+  TENANT_DATABASE_URL_TEMPLATE = "sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc"
+  TENANT_BASE_DOMAIN = "laravel-tenanted-saas.fly.dev"
+  TENANT_MAX_OPEN = "64"
+
+[mounts]
+  source = "tenanted_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "15s"
+    method = "GET"
+    path = "/health"
+    timeout = "3s"
