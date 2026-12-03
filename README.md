@@ -36,11 +36,11 @@ Requires `laravel-rust` `0.1.2+` and Rust `1.99+` (matching `laravel-rust`'s MSR
 
 ---
 
-## Quick Start (1 Line of Setup)
+## Quick Start
 
-### 1. Enable Tenancy on `Application::configure()`
+### 1. Enable Tenancy in 1 Line
 
-Import `laravel_tenanted::WithTenancy` and call `.with_tenancy()` (zero-config from env vars / `APP_URL`) or `.with_tenancy_using(|t| ...)` (exact sibling of `with_routing` and `with_middleware`):
+Import `laravel_tenanted::WithTenancy` and call `.with_tenancy()` on `Application::configure()`:
 
 ```rust
 use std::process::ExitCode;
@@ -48,42 +48,37 @@ use laravel_tenanted::WithTenancy;
 
 fn main() -> ExitCode {
     laravel::Application::configure()
-        // Zero-config 1-liner: `.with_tenancy()`
-        // Or declare your subdomain + schema inline (no Box::pin, no manual cache/provider wiring!):
-        .with_tenancy_using(|t| {
-            t.subdomain("myapp.com")
-                .create_table("invoices", |table| {
-                    table.id();
-                    table.string("label").unique();
-                    table.big_integer("cents");
-                });
-        })
+        .with_tenancy()
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 route.get("/invoices", list_invoices);
                 route.get("/invoices/{invoice}", show_invoice);
-                route.post("/invoices", create_invoice);
             });
         })
         .run()
 }
 ```
 
-`.with_tenancy()` / `.with_tenancy_using(...)` automatically wires everything behind the scenes:
-- **Env-driven defaults:** reads `TENANT_DATABASE_URL` (defaults to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`), `TENANT_BASE_DOMAIN` (or infers from `APP_URL`), `TENANT_AUTO_CREATE` (`false` in production, `true` locally), and `TENANT_MAX_OPEN` (`64`).
-- **Fail-closed DB guard:** `require_tenant()` is enabled by default so accidental queries outside a tenant scope error immediately.
-- **HTTP resolution + `TrustHosts`:** registers `ResolveTenantMiddleware` (subdomain + `X-Tenant-ID` fallback, ignoring `www`/`api`/`admin`, optional so public routes like `/health` just work) and auto-trusts `myapp.com` & `*.myapp.com`.
-- **Tenant-isolated cache:** registers the `"tenanted"` cache driver (`tenant:{id}:` prefixing, fail-closed) and sets it as the default cache store (opt out with `.keep_default_cache()`).
-- **DI + Artisan CLI:** binds `TenantManager` (`Inject<TenantManager>`) and registers all 5 commands (`tenant:create`, `tenant:migrate`, `tenant:list`, `tenant:evict`, `tenant:delete`).
+Need to declare a subdomain, signed-session resolver, or tenant tables in Rust? Swap `.with_tenancy()` for `.with_tenancy_using(|t| ...)`:
+
+```rust
+.with_tenancy_using(|t| {
+    t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
+        .create_table("invoices", |table| {
+            table.id();
+            table.string("label").unique();
+            table.big_integer("cents");
+        });
+})
+```
 
 ### 2. Write Completely Normal `laravel-rust` Code
 
-Inside any HTTP route, everything is **tenanted by default** — no wrappers required:
+No tenant columns, no custom query wrappers — standard models and Route Model Binding automatically run against the active tenant's database:
 
 ```rust
 use laravel::http::Json;
-use laravel::model::{create, model};
-use laravel::validation::Valid;
+use laravel::model::model;
 use laravel_tenanted::Tenant;
 
 #[model]
@@ -93,82 +88,46 @@ pub struct Invoice {
     pub cents: i64,
 }
 
-#[model(connection = "central")]
-pub struct BillingPlan {
-    pub id: i64,
-    pub name: String,
+// Queries ONLY the active tenant's DB (`Tenant` returns 400 if none is active):
+async fn list_invoices(_tenant: Tenant) -> laravel::Result<Json<Vec<Invoice>>> {
+    Ok(Json(Invoice::query().order_by(Invoice::id).get().await?))
 }
 
-#[laravel::input(fills = Invoice)]
-#[validate(anyone)]
-pub struct CreateInvoice {
-    #[validate(required, unique(Invoice::label))] // Scoped per tenant automatically!
-    pub label: String,
-    #[validate(required)]
-    pub cents: i64,
-}
-
-// `tenant: Tenant` guarantees an active tenant (400 Bad Request if absent).
-async fn list_invoices(tenant: Tenant) -> laravel::Result<Json<serde_json::Value>> {
-    let invoices = Invoice::query().order_by(Invoice::id).get().await?;
-    Ok(Json(serde_json::json!({ "tenant": tenant, "invoices": invoices })))
-}
-
-// Route Model Binding automatically queries ONLY the active tenant's DB (404 across tenants!).
+// Route Model Binding is automatically tenant-scoped (404 across tenants — zero IDOR):
 async fn show_invoice(_tenant: Tenant, invoice: Invoice) -> Json<Invoice> {
     Json(invoice)
 }
-
-// Validation, create!, cache, and queued jobs are all automatically tenant-scoped.
-async fn create_invoice(
-    _tenant: Tenant,
-    Valid(input): Valid<CreateInvoice>,
-) -> laravel::Result<Json<Invoice>> {
-    let invoice = create!(Invoice { ..input }).await?;
-
-    // Uses the `"tenanted"` cache driver — isolated to `tenant:{id}:invoice_count`.
-    laravel::cache::forget("invoice_count").await?;
-
-    // Automatically carries `tenant` via `laravel::context` into the background worker.
-    SendInvoiceReceipt { invoice_id: invoice.id }.dispatch().await?;
-
-    // Models marked `#[model(connection = "central")]` keep querying the central DB.
-    let _plans = BillingPlan::query().get().await?;
-
-    Ok(Json(invoice))
-}
 ```
 
-### 3. Background Jobs & CLI
-
-```rust
-#[derive(laravel::queue::Queueable)]
-pub struct SendInvoiceReceipt {
-    pub invoice_id: i64,
-}
-
-#[laravel::queue::job]
-impl SendInvoiceReceipt {
-    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
-        laravel_tenanted::TenantQueueMiddleware::required()
-    }
-
-    async fn handle(self) -> laravel::Result<()> {
-        // Automatically runs inside the dispatching tenant's DB scope!
-        let _invoice = Invoice::find_or_fail(self.invoice_id).await?;
-        Ok(())
-    }
-}
-```
+### 3. Provision & Migrate with Built-In Artisan Commands
 
 ```bash
-# Built-in Artisan CLI commands
 cargo run -- tenant:create acme
-cargo run -- tenant:list
 cargo run -- tenant:migrate --all
-cargo run -- tenant:evict --all
-cargo run -- tenant:delete acme --force
+cargo run -- tenant:list
 ```
+
+### What `.with_tenancy()` Wires Automatically
+
+- **Env-driven defaults:** `TENANT_DATABASE_URL` (defaults to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`), `TENANT_BASE_DOMAIN` (or inferred from `APP_URL`), `TENANT_AUTO_CREATE` (`false` when `APP_ENV=production`, `true` locally), and `TENANT_MAX_OPEN` (`64`).
+- **Fail-closed DB guard:** `require_tenant()` is enabled by default so accidental queries outside a tenant scope error immediately instead of leaking data.
+- **HTTP resolution + `TrustHosts`:** registers `ResolveTenantMiddleware` (subdomain + `X-Tenant-ID` fallback with anti-spoofing, ignoring `www`/`api`/`admin`, optional so `/health` works) and auto-trusts `myapp.com` & `*.myapp.com`.
+- **Tenant-isolated cache:** registers the `"tenanted"` cache store (`tenant:{id}:` prefixing, fail-closed) as the default cache store.
+- **DI + Artisan CLI:** binds `TenantManager` and registers `tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, and `tenant:delete`.
+
+---
+
+## Full-Stack Isolation Out of the Box
+
+- **Central (shared) models** — pin shared tables to `"central"` and query them anywhere:
+  ```rust
+  #[model(connection = "central")]
+  pub struct BillingPlan { pub id: i64, pub name: String }
+  ```
+- **Cache & atomic locks** — `laravel::cache::put("banner", "Hi", ...)` automatically namespaces keys to `tenant:{id}:banner` and flushes only the active tenant.
+- **File storage** — `laravel_tenanted::storage().put("exports/report.csv", bytes)` (or `storage_disk("s3")`) automatically prefixes paths to `tenants/{id}/...` and blocks path traversal.
+- **Background jobs** — add `laravel_tenanted::TenantQueueMiddleware::required()` on any `#[laravel::queue::job]` and dispatched jobs automatically restore the dispatching tenant via `laravel::context`.
+- **Inertia + Org Switcher** — use `t.session("active_org")` to resolve tenants from the signed Laravel session cookie (see [Inertia Org Switcher Guide](docs/inertia-org-switcher.md)).
 
 ---
 

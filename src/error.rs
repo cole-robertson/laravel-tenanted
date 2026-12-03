@@ -85,7 +85,7 @@ impl fmt::Display for TenantedError {
             }
             Self::NotConfigured => write!(
                 f,
-                "TenantManager is not registered — add TenantedServiceProvider to Application::configure() or call set_global_manager(...)"
+                "TenantManager is not registered — call .with_tenancy() on Application::configure() (or register TenantedServiceProvider / set_global_manager)"
             ),
             Self::InvalidUrlTemplate { template } => write!(
                 f,

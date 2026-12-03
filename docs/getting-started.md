@@ -60,9 +60,20 @@ If your app uses PostgreSQL or MySQL and does not need SQLite:
 laravel-tenanted = { version = "0.1", default-features = false, features = ["postgres"] }
 ```
 
-### 2. Enable Tenancy in 1 Line (Automagic)
+### 2. Enable Tenancy in 1 Line
 
-Import `WithTenancy` and call `.with_tenancy()` (zero-config) or `.with_tenancy_using(|t| ...)` right on `laravel::Application::configure()` — the exact same fluent style as `.with_routing(...)` and `.with_middleware(...)`:
+Import `WithTenancy` and call `.with_tenancy()` right on `laravel::Application::configure()` — the exact same fluent style as `.with_routing(...)` and `.with_middleware(...)`:
+
+```rust
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_tenancy()
+    .with_routing(...)
+    .run()
+```
+
+Or customize your subdomain / session resolver and tenant tables inline with `.with_tenancy_using(|t| ...)`:
 
 ```rust
 use laravel_tenanted::WithTenancy;
@@ -81,17 +92,6 @@ laravel::Application::configure()
     .run()
 ```
 
-Or go **completely zero-config** and configure everything via `.env`:
-
-```rust
-use laravel_tenanted::WithTenancy;
-
-laravel::Application::configure()
-    .with_tenancy()
-    .with_routing(...)
-    .run()
-```
-
 With `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automatically wires:
 - **Database template & pool limits** from env vars (defaulting to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, `max_open_tenants = 64`, `max_connections_per_tenant = 4`)
 - **Fail-closed mode (`require_tenant`)** enabled by default so accidental queries outside a tenant scope fail loudly instead of leaking data
@@ -106,7 +106,7 @@ With `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automati
 | `TENANT_DATABASE_URL` | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | URL template containing `{tenant}` (also reads `TENANT_DATABASE_URL_TEMPLATE`) |
 | `TENANT_BASE_DOMAIN` | Inferred from `APP_URL` | Subdomain base host (e.g. `myapp.com` → `acme.myapp.com`) |
 | `TENANT_HEADER` | `x-tenant-id` | Header fallback name (set empty to disable) |
-| `TENANT_AUTO_CREATE` | `true` | `false` rejects unknown tenants with `404` |
+| `TENANT_AUTO_CREATE` | `false` in `APP_ENV=production`, `true` locally | `false` rejects unknown tenants with `404` |
 | `TENANT_REQUIRE` | `true` | Fail closed on queries outside a tenant scope |
 | `TENANT_MAX_OPEN` | `64` | LRU cap on open tenant pools in RAM |
 | `TENANT_MAX_CONNECTIONS` | `4` | Max connections per open tenant pool |

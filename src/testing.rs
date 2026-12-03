@@ -14,12 +14,10 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// let env = laravel_tenanted::testing::TempTenants::new();
 /// let config = env.config()
 ///     .require_tenant()
-///     .schema_migration("create_invoices", |tx| Box::pin(async move {
-///         tx.schema().create("invoices", |t| {
-///             t.id();
-///             t.string("label");
-///         }).await
-///     }));
+///     .create_table("invoices", |t| {
+///         t.id();
+///         t.string("label");
+///     });
 /// ```
 pub struct TempTenants {
     root: PathBuf,

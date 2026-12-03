@@ -17,19 +17,15 @@
 
 ## 2. Environment-Driven Configuration
 
-Drive your URL template, base domain, and pool limits from environment variables so local dev, staging, and production run the exact same binary:
+`.with_tenancy()` and `.with_tenancy_using(...)` read your environment variables automatically — no manual `std::env::var(...)` parsing required — so local dev, staging, and production run the exact same binary:
 
-```rust
-let url_template = std::env::var("TENANT_DATABASE_URL_TEMPLATE")
-    .unwrap_or_else(|_| "sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc".into());
-
-let base_domain = std::env::var("TENANT_BASE_DOMAIN")
-    .unwrap_or_else(|_| "myapp.test".into());
-
-let max_open: usize = std::env::var("TENANT_MAX_OPEN")
-    .ok()
-    .and_then(|v| v.parse().ok())
-    .unwrap_or(64);
+```dotenv
+APP_ENV=production
+APP_URL=https://myapp.com
+TENANT_BASE_DOMAIN=myapp.com
+TENANT_DATABASE_URL=sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc
+TENANT_MAX_OPEN=64
+# TENANT_AUTO_CREATE defaults to false automatically when APP_ENV=production
 ```
 
 ---
@@ -41,7 +37,7 @@ When serving `<tenant>.myapp.com`:
 1. **DNS:** Add a wildcard `A` / `AAAA` / `CNAME` record for `*.myapp.com` pointing to your load balancer or server.
 2. **TLS:** Issue a wildcard certificate (`*.myapp.com` + `myapp.com`) via Caddy, Cloudflare, Fly.io, or Let's Encrypt DNS-01.
 3. **Preserve the `Host` header:** Ensure your reverse proxy forwards the original `Host` header (`proxy_set_header Host $host;` in Nginx; automatic in Caddy and Kamal Proxy).
-4. **`TrustHosts`:** `TenantedServiceProvider::resolve_from_subdomain("myapp.com")` automatically configures `laravel-rust`'s `TrustHosts` middleware to allow `myapp.com` and `*.myapp.com`. If you pass a custom `TrustHosts` config in `.with_middleware(...)`, remember to include `"*.myapp.com"`.
+4. **`TrustHosts`:** `.with_tenancy()` / `.with_tenancy_using(|t| { t.subdomain("myapp.com"); })` (and `TenantedServiceProvider::resolve_from_subdomain`) automatically configures `laravel-rust`'s `TrustHosts` middleware to allow `myapp.com` and `*.myapp.com`. If you pass a custom `TrustHosts` config in `.with_middleware(...)`, remember to include `"*.myapp.com"`.
 
 ---
 

@@ -1,38 +1,69 @@
 //! Storage-agnostic **database-per-tenant** support for `laravel-rust` — the idiomatic Rust
-//! equivalent of Rails' `activerecord-tenanted`, with **zero dependency on LiteVault**!
+//! equivalent of Rails' `activerecord-tenanted`, with **zero dependency on LiteVault**.
 //!
 //! Built natively on `laravel::db::DatabaseManager`, `DatabaseManager::using_connection`,
-//! `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::event`,
-//! `laravel::errors::Status`, and Artisan commands so **completely vanilla `laravel-rust` code**
-//! (`#[model]`, `create!(...)`, `db::table(...)`, `db::query!(...)`, `db::transaction(...)`,
-//! route model binding, queues, cache, and logs) is **100% automatically tenant-scoped** across:
-//! - **Plain local SQLite** (`sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`),
-//! - **Postgres / MySQL** (`postgres://user:pass@host/tenant_{tenant}`), or
+//! `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::storage`,
+//! `laravel::event`, `laravel::errors::Status`, and Artisan commands so **completely ordinary
+//! `laravel-rust` code** (`#[model]`, `create!(...)`, `db::table(...)`, `db::query!(...)`,
+//! `db::transaction(...)`, Route Model Binding, DB validation, queues, cache, file storage, and
+//! logs) is **automatically tenant-scoped** across:
+//! - **Plain local SQLite** (`sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, default),
+//! - **PostgreSQL / MySQL** (`postgres://user:pass@host/tenant_{tenant}`), or
 //! - **LiteVault S3/R2 SQLite VFS** (`laravel_rust_litevault::tenanted_database_url("tenants/{tenant}/main")`).
 //!
 //! # Quick Start
+//!
+//! Enable multi-tenancy in **1 line** on `Application::configure()`:
+//!
 //! ```rust,ignore
-//! use laravel_tenanted::{TenantConfig, TenantedServiceProvider};
+//! use laravel_tenanted::WithTenancy;
 //!
-//! // 1. Register once in Application::configure():
-//! let config = TenantConfig::new("sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc")
-//!     .require_tenant() // fail-closed: errors if any query runs outside a tenant scope!
-//!     .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
-//!         Box::pin(async move {
-//!             tx.schema().create("invoices", |table| {
+//! laravel::Application::configure()
+//!     .with_tenancy()
+//!     .with_routing(|routing, _| {
+//!         routing.routes(|route| {
+//!             route.get("/invoices", list_invoices);
+//!         });
+//!     })
+//!     .run()
+//! ```
+//!
+//! Or customize your subdomain / session resolver and tenant tables inline with
+//! `.with_tenancy_using(|t| ...)` (no `Box::pin`, no manual provider/cache wiring):
+//!
+//! ```rust,ignore
+//! use laravel_tenanted::WithTenancy;
+//!
+//! laravel::Application::configure()
+//!     .with_tenancy_using(|t| {
+//!         t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
+//!             .create_table("invoices", |table| {
 //!                 table.id();
-//!                 table.string("label");
+//!                 table.string("label").unique();
 //!                 table.big_integer("cents");
-//!             }).await
-//!         })
-//!     });
+//!             });
+//!     })
+//!     .with_routing(|routing, _| {
+//!         routing.routes(|route| {
+//!             route.get("/invoices", list_invoices);
+//!         });
+//!     })
+//!     .run()
+//! ```
 //!
-//! // .with_providers(|p| p.add(TenantedServiceProvider::new(config).resolve_from_subdomain("myapp.com")))
+//! Inside any route, job, or [`using_tenant`] scope, write completely normal `laravel-rust` code:
 //!
-//! // 2. Inside ANY controller, job, or `tenancy::run("acme", ...)`:
-//! //    Write 100% normal laravel-rust Models, Queries, Cache, and Queue code!
-//! let invoice = create!(Invoice { label: "INV-1", cents: 5000 }).await?;
-//! let all: Vec<Invoice> = Invoice::query().get().await?;
+//! ```rust,ignore
+//! use laravel::http::Json;
+//! use laravel::model::model;
+//! use laravel_tenanted::Tenant;
+//!
+//! #[model]
+//! pub struct Invoice { pub id: i64, pub label: String, pub cents: i64 }
+//!
+//! async fn list_invoices(_tenant: Tenant) -> laravel::Result<Json<Vec<Invoice>>> {
+//!     Ok(Json(Invoice::query().get().await?))
+//! }
 //! ```
 
 pub mod builder;
