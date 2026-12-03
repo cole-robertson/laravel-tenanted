@@ -1,6 +1,5 @@
-//! Complete runnable multi-tenant SaaS example using `laravel-tenanted` with local SQLite
-//! (swap the URL template for Postgres, MySQL, or `laravel_rust_litevault::tenanted_database_url`
-//! with zero controller changes).
+//! Complete runnable multi-tenant SaaS example using `laravel-tenanted` with one-line
+//! `.with_tenancy_using(...)` registration.
 //!
 //! Run the HTTP server:
 //! ```bash
@@ -12,29 +11,13 @@
 //! cargo run -p laravel-tenanted --example saas -- tenant:create acme
 //! cargo run -p laravel-tenanted --example saas -- tenant:list
 //! ```
-//!
-//! Try it with curl:
-//! ```bash
-//! # Public route (no tenant required):
-//! curl http://127.0.0.1:8000/health
-//!
-//! # Create and read isolated tenant invoices via header (or `<tenant>.myapp.test` subdomain):
-//! curl -X POST http://127.0.0.1:8000/invoices \
-//!   -H "X-Tenant-ID: acme" -H "Content-Type: application/json" \
-//!   -d '{"label":"INV-001","cents":5000}'
-//!
-//! curl http://127.0.0.1:8000/invoices -H "X-Tenant-ID: acme"
-//! curl http://127.0.0.1:8000/invoices -H "X-Tenant-ID: globex"
-//! ```
 
 use std::process::ExitCode;
 
 use laravel::http::Json;
 use laravel::model::{create, model};
 use laravel::validation::Valid;
-use laravel_tenanted::{
-    ResolveTenantMiddleware, Tenant, TenantConfig, TenantedServiceProvider,
-};
+use laravel_tenanted::{Tenant, WithTenancy};
 
 #[model]
 pub struct Invoice {
@@ -53,39 +36,19 @@ pub struct CreateInvoice {
 }
 
 fn main() -> ExitCode {
-    let config = TenantConfig::new("sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc")
-        .require_tenant()
-        .max_open_tenants(64)
-        .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
-            Box::pin(async move {
-                tx.schema()
-                    .create("invoices", |table| {
-                        table.id();
-                        table.string("label").unique();
-                        table.big_integer("cents");
-                    })
-                    .await
-            })
-        });
-
     laravel::Application::configure()
-        .with_providers(|p| {
-            p.add(
-                TenantedServiceProvider::new(config).with_middleware(
-                    ResolveTenantMiddleware::with_subdomain("myapp.test")
-                        .ignore_subdomains(["www", "api"])
-                        .optional(),
-                ),
-            );
+        .with_tenancy_using(|t| {
+            t.subdomain("myapp.test").create_table("invoices", |table| {
+                table.id();
+                table.string("label").unique();
+                table.big_integer("cents");
+            });
         })
         .with_routing(|routing, _| {
             routing.routes(|r| {
-                // Public/marketing route — works with or without a tenant!
+                // Public route — works with or without a tenant!
                 r.get("/health", |tenant: Option<Tenant>| async move {
-                    Json(serde_json::json!({
-                        "status": "ok",
-                        "tenant": tenant,
-                    }))
+                    Json(serde_json::json!({ "status": "ok", "tenant": tenant }))
                 });
 
                 // 100% vanilla laravel-rust controllers — automatically scoped to the active tenant!
@@ -97,7 +60,6 @@ fn main() -> ExitCode {
                     })))
                 });
 
-                // Route model binding (`invoice: Invoice`) automatically queries ONLY this tenant's DB!
                 r.get(
                     "/invoices/{invoice}",
                     |tenant: Tenant, invoice: Invoice| async move {
@@ -108,7 +70,6 @@ fn main() -> ExitCode {
                     },
                 );
 
-                // Input validation (`unique(Invoice::label)`) is automatically scoped per tenant!
                 r.post(
                     "/invoices",
                     |_tenant: Tenant, Valid(input): Valid<CreateInvoice>| async move {

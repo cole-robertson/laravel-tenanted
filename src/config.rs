@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use laravel::db::AnyTransaction;
+use laravel::db::schema::Blueprint;
 use serde::Serialize;
 
 use crate::error::{TenantedError, sanitize_tenant_id};
@@ -158,6 +159,53 @@ impl TenantConfig {
         }
     }
 
+    /// Build a zero-config [`TenantConfig`] populated from environment variables with safe defaults:
+    ///
+    /// - `TENANT_DATABASE_URL` or `TENANT_DATABASE_URL_TEMPLATE`
+    ///   (default: `"sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc"`)
+    /// - `TENANT_REQUIRE` (default: `true` — fail-closed!)
+    /// - `TENANT_AUTO_CREATE` (default: `false` when `APP_ENV=production`, `true` otherwise)
+    /// - `TENANT_MAX_OPEN` (default: `64`)
+    /// - `TENANT_MAX_CONNECTIONS` (default: `4`)
+    /// - `TENANT_CONTEXT_KEY` (default: `"tenant"`)
+    /// - `TENANT_CENTRAL_CONNECTION` (optional)
+    pub fn from_env() -> Self {
+        let url_template = std::env::var("TENANT_DATABASE_URL")
+            .or_else(|_| std::env::var("TENANT_DATABASE_URL_TEMPLATE"))
+            .unwrap_or_else(|_| "sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc".into());
+
+        let is_prod = std::env::var("APP_ENV")
+            .map(|v| v.eq_ignore_ascii_case("production") || v.eq_ignore_ascii_case("prod"))
+            .unwrap_or(false);
+
+        let require_tenant = env_bool("TENANT_REQUIRE").unwrap_or(true);
+        let auto_create = env_bool("TENANT_AUTO_CREATE").unwrap_or(!is_prod);
+        let max_open = std::env::var("TENANT_MAX_OPEN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64);
+        let max_conns = std::env::var("TENANT_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(4);
+        let context_key =
+            std::env::var("TENANT_CONTEXT_KEY").unwrap_or_else(|_| "tenant".into());
+
+        let mut cfg = Self::new(url_template)
+            .auto_create(auto_create)
+            .max_open_tenants(max_open)
+            .max_connections_per_tenant(max_conns)
+            .context_key(context_key);
+        cfg.require_tenant = require_tenant;
+
+        if let Ok(central) = std::env::var("TENANT_CENTRAL_CONNECTION")
+            && !central.trim().is_empty()
+        {
+            cfg = cfg.central_connection(central.trim().to_owned());
+        }
+        cfg
+    }
+
     pub fn connection_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.connection_prefix = prefix.into();
         self
@@ -228,6 +276,59 @@ impl TenantConfig {
     {
         self.migrations.push(TenantMigration::schema(name, f));
         self
+    }
+
+    /// Add a zero-boilerplate table-creation migration using Laravel's native [`Blueprint`] API —
+    /// no `Box::pin(async move { ... })` needed!
+    ///
+    /// Auto-names the migration `create_<table>_table`. Use [`Self::create_table_named`] for a
+    /// custom migration name.
+    pub fn create_table<F>(self, table: impl Into<String>, define: F) -> Self
+    where
+        F: Fn(&mut Blueprint) + Send + Sync + 'static,
+    {
+        let table = table.into();
+        let name = format!("create_{table}_table");
+        self.create_table_named(name, table, define)
+    }
+
+    /// Add a named table-creation migration using Laravel's native [`Blueprint`] API.
+    pub fn create_table_named<F>(
+        self,
+        migration_name: impl Into<String>,
+        table: impl Into<String>,
+        define: F,
+    ) -> Self
+    where
+        F: Fn(&mut Blueprint) + Send + Sync + 'static,
+    {
+        let table = table.into();
+        let define = Arc::new(define);
+        self.schema_migration(migration_name, move |tx| {
+            let table = table.clone();
+            let define = Arc::clone(&define);
+            Box::pin(async move { tx.schema().create(table, move |bp| define(bp)).await })
+        })
+    }
+
+    /// Add a named table-alteration migration using Laravel's native [`Blueprint`] API —
+    /// no `Box::pin(async move { ... })` needed!
+    pub fn alter_table<F>(
+        self,
+        migration_name: impl Into<String>,
+        table: impl Into<String>,
+        define: F,
+    ) -> Self
+    where
+        F: Fn(&mut Blueprint) + Send + Sync + 'static,
+    {
+        let table = table.into();
+        let define = Arc::new(define);
+        self.schema_migration(migration_name, move |tx| {
+            let table = table.clone();
+            let define = Arc::clone(&define);
+            Box::pin(async move { tx.schema().alter(table, move |bp| define(bp)).await })
+        })
     }
 
     /// Add a named raw SQL migration (`&'static str` for compile-time `SqlSafeStr` safety).
@@ -301,4 +402,13 @@ pub struct TenantPoolStats {
     pub max_open_tenants: usize,
     pub total_evictions: u64,
     pub active_tenant_ids: Vec<String>,
+}
+
+fn env_bool(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }

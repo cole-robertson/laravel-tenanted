@@ -35,6 +35,7 @@
 //! let all: Vec<Invoice> = Invoice::query().get().await?;
 //! ```
 
+pub mod builder;
 pub mod cache;
 pub mod commands;
 pub mod config;
@@ -52,6 +53,7 @@ use std::sync::Arc;
 
 use laravel::db::{AnyConnection, Builder};
 
+pub use builder::{TenancyBuilder, WithTenancy};
 pub use cache::{TenantedCache, TenantedCacheSettings, TenantedCacheStore};
 pub use commands::{
     TenantCreateCommand, TenantDeleteCommand, TenantEvictCommand, TenantListCommand,

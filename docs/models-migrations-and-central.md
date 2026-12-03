@@ -104,29 +104,37 @@ Tenant migrations run inside a database transaction and are recorded in Laravel'
 
 ### Native Schema Blueprint Migrations (Recommended)
 
+Use `.create_table(...)` and `.alter_table(...)` directly on `.with_tenancy_using(|t| ...)` or `TenantConfig` — no `Box::pin(async move { ... })` boilerplate required:
+
 ```rust
-let config = TenantConfig::new("sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc")
-    .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
-        Box::pin(async move {
-            tx.schema()
-                .create("invoices", |table| {
-                    table.id();
-                    table.string("label").unique();
-                    table.big_integer("cents");
-                    table.timestamps();
-                })
-                .await
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.create_table("invoices", |table| {
+            table.id();
+            table.string("label").unique();
+            table.big_integer("cents");
+            table.timestamps();
         })
+        .alter_table("2026_02_15_000002_add_paid_at_to_invoices", "invoices", |table| {
+            table.timestamp("paid_at").nullable();
+        });
     })
-    .schema_migration("2026_02_15_000002_add_paid_at_to_invoices", |tx| {
-        Box::pin(async move {
-            tx.schema()
-                .table("invoices", |table| {
-                    table.timestamp("paid_at").nullable();
-                })
-                .await
-        })
-    });
+```
+
+For multi-step transactional migrations (seeding rows, inspecting schema, running multiple statements in one transaction), use `.schema_migration(...)`:
+
+```rust
+t.schema_migration("2026_03_01_000003_backfill_defaults", |tx| {
+    Box::pin(async move {
+        tx.schema()
+            .alter("invoices", |table| {
+                table.string("currency").default("USD");
+            })
+            .await
+    })
+});
 ```
 
 ### Compile-Time Safe SQL Migrations

@@ -60,38 +60,78 @@ If your app uses PostgreSQL or MySQL and does not need SQLite:
 laravel-tenanted = { version = "0.1", default-features = false, features = ["postgres"] }
 ```
 
-### 2. Configure `TenantConfig`
+### 2. Enable Tenancy in 1 Line (Automagic)
+
+Import `WithTenancy` and call `.with_tenancy()` (zero-config) or `.with_tenancy_using(|t| ...)` right on `laravel::Application::configure()` — the exact same fluent style as `.with_routing(...)` and `.with_middleware(...)`:
+
+```rust
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.subdomain("myapp.com")
+            .auto_create(false) // reject unknown tenants with 404
+            .create_table("invoices", |table| {
+                table.id();
+                table.string("label").unique();
+                table.big_integer("cents");
+            });
+    })
+    .with_routing(...)
+    .run()
+```
+
+Or go **completely zero-config** and configure everything via `.env`:
+
+```rust
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_tenancy()
+    .with_routing(...)
+    .run()
+```
+
+With `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automatically wires:
+- **Database template & pool limits** from env vars (defaulting to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, `max_open_tenants = 64`, `max_connections_per_tenant = 4`)
+- **Fail-closed mode (`require_tenant`)** enabled by default so accidental queries outside a tenant scope fail loudly instead of leaking data
+- **`ResolveTenantMiddleware` + `TrustHosts`** auto-configured from `TENANT_BASE_DOMAIN` / `APP_URL` (ignoring `www`, `api`, `admin`), with `X-Tenant-ID` header fallback (call `.subdomain_only()` to disable header fallback)
+- **Tenant-isolated `"tenanted"` cache store** registered and set as the default cache store (opt out with `.keep_default_cache()` or `.without_tenanted_cache()`)
+- **All 5 `tenant:*` Artisan commands** (`tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, `tenant:delete`)
+
+#### Environment Variables Recognized Automatically
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TENANT_DATABASE_URL` | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | URL template containing `{tenant}` (also reads `TENANT_DATABASE_URL_TEMPLATE`) |
+| `TENANT_BASE_DOMAIN` | Inferred from `APP_URL` | Subdomain base host (e.g. `myapp.com` → `acme.myapp.com`) |
+| `TENANT_HEADER` | `x-tenant-id` | Header fallback name (set empty to disable) |
+| `TENANT_AUTO_CREATE` | `true` | `false` rejects unknown tenants with `404` |
+| `TENANT_REQUIRE` | `true` | Fail closed on queries outside a tenant scope |
+| `TENANT_MAX_OPEN` | `64` | LRU cap on open tenant pools in RAM |
+| `TENANT_MAX_CONNECTIONS` | `4` | Max connections per open tenant pool |
+| `TENANT_CENTRAL_CONNECTION` | *(unset)* | Central DB connection name for `without_tenant(...)` |
+
+<details>
+<summary>Manual registration with <code>TenantConfig</code> + <code>TenantedServiceProvider</code></summary>
+
+If you prefer explicit provider wiring (e.g. building `TenantConfig` dynamically in another module):
 
 ```rust
 use laravel_tenanted::{TenantConfig, TenantedServiceProvider};
 
 let tenancy = TenantConfig::new("sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc")
-    // Fail closed if any tenanted model/query runs outside a tenant scope:
     .require_tenant()
-    // Optional: set the central DB connection name for `without_tenant(...)`:
     .central_connection("central")
-    // Optional: reject unknown tenants with 404 instead of creating them lazily:
     .auto_create(false)
-    // Keep at most 64 tenant SQLite pools open in RAM (LRU-evicted cleanly):
     .max_open_tenants(64)
     .max_connections_per_tenant(4)
-    // Transactional migrations applied idempotently once per tenant:
-    .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
-        Box::pin(async move {
-            tx.schema()
-                .create("invoices", |table| {
-                    table.id();
-                    table.string("label").unique();
-                    table.big_integer("cents");
-                })
-                .await
-        })
+    .create_table("invoices", |table| {
+        table.id();
+        table.string("label").unique();
+        table.big_integer("cents");
     });
-```
 
-### 3. Register the Service Provider
-
-```rust
 laravel::Application::configure()
     .with_providers(|providers| {
         providers.add(
@@ -102,7 +142,9 @@ laravel::Application::configure()
     .run()
 ```
 
-### 4. Provision Your First Tenant
+</details>
+
+### 3. Provision Your First Tenant
 
 If `auto_create(true)` (default), the first request to `acme.myapp.com` creates and migrates `storage/tenants/acme/main.sqlite3` automatically.
 

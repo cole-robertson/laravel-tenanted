@@ -14,7 +14,7 @@ use laravel_tenanted::testing::TempTenants;
 use laravel_tenanted::{
     ResolveTenantMiddleware, Tenant, TenantConfig, TenantCreated, TenantDeleted, TenantEntered,
     TenantEvicted, TenantExited, TenantMigrated, TenantQueueMiddleware, TenantedError,
-    TenantedServiceProvider,
+    TenantedServiceProvider, WithTenancy,
 };
 
 #[model]
@@ -813,4 +813,93 @@ async fn route_model_binding_unique_validation_and_tenant_delete_command() {
     assert!(!temp.tenant_db_path("globex").exists());
     assert!(temp.tenant_db_path("acme").is_file());
     assert_eq!(deleted_log.lock().unwrap().as_slice(), ["globex"]);
+}
+
+#[tokio::test]
+async fn automagic_with_tenancy_using_wires_db_cache_middleware_migrations_and_commands() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+
+    // ZERO TenantedServiceProvider, ZERO ResolveTenantMiddleware, ZERO StoreConfig, ZERO Box::pin!
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_tenancy_using(|t| {
+            t.database(tpl)
+                .subdomain("saas.test")
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label").unique();
+                    table.big_integer("cents");
+                });
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|r| {
+                r.get("/health", |tenant: Option<Tenant>| async move {
+                    Json(serde_json::json!({ "ok": true, "tenant": tenant }))
+                });
+                r.post(
+                    "/invoices",
+                    |tenant: Tenant, Valid(input): Valid<CreateInvoiceInput>| async move {
+                        let inv = create!(Invoice { ..input }).await?;
+                        laravel::cache::put("last_label", &inv.label, 5.minutes()).await?;
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({
+                            "tenant": tenant,
+                            "label": inv.label,
+                        })))
+                    },
+                );
+                r.get("/last-cached", |tenant: Tenant| async move {
+                    let val: Option<String> = laravel::cache::get("last_label").await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({
+                        "tenant": tenant,
+                        "last_label": val,
+                    })))
+                });
+            });
+        })
+        .create();
+
+    // 1. Public route works cleanly with no tenant.
+    app.get("/health")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", serde_json::Value::Null);
+
+    // 2. Subdomain + TrustHosts + create_table + automatic `"tenanted"` cache ALL work out of the box!
+    app.post("http://acme.saas.test/invoices")
+        .header("accept", "application/json")
+        .json(serde_json::json!({ "label": "AUTO-1", "cents": 1500 }))
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme")
+        .assert_json_path("label", "AUTO-1");
+
+    app.get("http://acme.saas.test/last-cached")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("last_label", "AUTO-1");
+
+    // 3. `globex` has isolated cache + DB!
+    app.get("http://globex.saas.test/last-cached")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("last_label", serde_json::Value::Null);
+
+    // 4. Fail-closed `require_tenant` is enabled by default!
+    app.scope(async || -> laravel::Result<()> {
+        let err = Invoice::query().get().await.unwrap_err();
+        assert!(TenantedError::is_no_tenant(&err));
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 5. Artisan commands auto-registered too!
+    app.command("tenant:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("acme");
 }

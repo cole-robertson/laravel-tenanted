@@ -2,6 +2,13 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Automagic one-line registration via `WithTenancy` (`Application::configure().with_tenancy()` and `.with_tenancy_using(|t| ...)`): automatically wires env-driven `TenantConfig`, fail-closed `require_tenant()`, `ResolveTenantMiddleware` + `TrustHosts`, `"tenanted"` cache store as default, `TenantManager`, and all 5 `tenant:*` Artisan commands.
+- `TenantConfig::from_env()` reading `TENANT_DATABASE_URL`, `TENANT_AUTO_CREATE`, `TENANT_REQUIRE`, `TENANT_MAX_OPEN`, `TENANT_MAX_CONNECTIONS`, and `TENANT_CENTRAL_CONNECTION`.
+- Zero-boilerplate schema blueprint helpers `create_table`, `create_table_named`, and `alter_table` on `TenantConfig` and `TenancyBuilder` (no `Box::pin(async move { ... })` needed).
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

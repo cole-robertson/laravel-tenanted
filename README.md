@@ -36,38 +36,27 @@ Requires `laravel-rust` `0.1.2+` and Rust `1.99+` (matching `laravel-rust`'s MSR
 
 ---
 
-## Quick Start (3 Minutes)
+## Quick Start (1 Line of Setup)
 
-### 1. Register `TenantedServiceProvider`
+### 1. Enable Tenancy on `Application::configure()`
 
-Configure your database URL template with a `{tenant}` placeholder, enable `.require_tenant()` for fail-closed protection, and register your tenant migrations:
+Import `laravel_tenanted::WithTenancy` and call `.with_tenancy()` (zero-config from env vars / `APP_URL`) or `.with_tenancy_using(|t| ...)` (exact sibling of `with_routing` and `with_middleware`):
 
 ```rust
 use std::process::ExitCode;
-use laravel_tenanted::{TenantConfig, TenantedServiceProvider};
+use laravel_tenanted::WithTenancy;
 
 fn main() -> ExitCode {
-    let tenancy = TenantConfig::new("sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc")
-        .require_tenant()
-        .max_open_tenants(64)
-        .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
-            Box::pin(async move {
-                tx.schema()
-                    .create("invoices", |table| {
-                        table.id();
-                        table.string("label").unique();
-                        table.big_integer("cents");
-                    })
-                    .await
-            })
-        });
-
     laravel::Application::configure()
-        .with_providers(|providers| {
-            providers.add(
-                TenantedServiceProvider::new(tenancy)
-                    .resolve_from_subdomain("myapp.com"),
-            );
+        // Zero-config 1-liner: `.with_tenancy()`
+        // Or declare your subdomain + schema inline (no Box::pin, no manual cache/provider wiring!):
+        .with_tenancy_using(|t| {
+            t.subdomain("myapp.com")
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label").unique();
+                    table.big_integer("cents");
+                });
         })
         .with_routing(|routing, _| {
             routing.routes(|route| {
@@ -80,11 +69,12 @@ fn main() -> ExitCode {
 }
 ```
 
-`TenantedServiceProvider` automatically wires:
-- `TenantManager` into the application DI container (`Inject<TenantManager>` works in controllers, jobs, listeners, and Artisan commands, with clean per-`Application` test isolation)
-- `ResolveTenantMiddleware` + automatic `TrustHosts` allowlisting for `myapp.com` and `*.myapp.com`
-- The `"tenanted"` `laravel::cache` driver (`tenant:{id}:` prefixing, fail-closed outside a tenant)
-- Five native Artisan commands: `tenant:create`, `tenant:migrate`, `tenant:list`, `tenant:evict`, and `tenant:delete`
+`.with_tenancy()` / `.with_tenancy_using(...)` automatically wires everything behind the scenes:
+- **Env-driven defaults:** reads `TENANT_DATABASE_URL` (defaults to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`), `TENANT_BASE_DOMAIN` (or infers from `APP_URL`), `TENANT_AUTO_CREATE` (`false` in production, `true` locally), and `TENANT_MAX_OPEN` (`64`).
+- **Fail-closed DB guard:** `require_tenant()` is enabled by default so accidental queries outside a tenant scope error immediately.
+- **HTTP resolution + `TrustHosts`:** registers `ResolveTenantMiddleware` (subdomain + `X-Tenant-ID` fallback, ignoring `www`/`api`/`admin`, optional so public routes like `/health` just work) and auto-trusts `myapp.com` & `*.myapp.com`.
+- **Tenant-isolated cache:** registers the `"tenanted"` cache driver (`tenant:{id}:` prefixing, fail-closed) and sets it as the default cache store (opt out with `.keep_default_cache()`).
+- **DI + Artisan CLI:** binds `TenantManager` (`Inject<TenantManager>`) and registers all 5 commands (`tenant:create`, `tenant:migrate`, `tenant:list`, `tenant:evict`, `tenant:delete`).
 
 ### 2. Write Completely Normal `laravel-rust` Code
 
