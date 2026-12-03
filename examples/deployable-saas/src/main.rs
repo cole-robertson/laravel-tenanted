@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use laravel::config::database::ConnectionConfig;
+use laravel::config::filesystems::LocalDisk;
 use laravel::container::{Container, Inject, Registrar};
 use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
@@ -14,8 +16,8 @@ use laravel::routing::Params;
 use laravel::time::ToSpan;
 use laravel::validation::Valid;
 use laravel_tenanted::{
-    Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantEvicted, TenantMigrated,
-    TenantQueueMiddleware, TenantedError, WithTenancy,
+    Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantEvicted, TenantExited,
+    TenantMigrated, TenantQueueMiddleware, TenantedError, WithTenancy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +76,7 @@ impl SendInvoiceReceipt {
 struct EventEntry {
     kind: &'static str,
     detail: String,
+    ts_ms: u64,
 }
 
 #[derive(Default)]
@@ -81,12 +84,17 @@ struct EventLog(Mutex<VecDeque<EventEntry>>);
 
 impl EventLog {
     fn push(&self, kind: &'static str, detail: impl Into<String>) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         let mut q = self.0.lock().unwrap();
         q.push_front(EventEntry {
             kind,
             detail: detail.into(),
+            ts_ms,
         });
-        while q.len() > 25 {
+        while q.len() > 80 {
             q.pop_back();
         }
     }
@@ -108,6 +116,20 @@ struct CreateTenantReq {
 struct SetCacheReq {
     #[validate(required)]
     value: String,
+}
+
+#[laravel::input]
+#[validate(anyone)]
+struct PutFileReq {
+    #[validate(required)]
+    path: String,
+    #[validate(required)]
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct FilePathParam {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +204,19 @@ fn main() -> ExitCode {
         .unwrap_or_else(|_| "sqlite://storage/central.sqlite3?mode=rwc".into());
     ensure_sqlite_parent(&central_url);
 
+    let uploads_root = std::env::var("TENANT_STORAGE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            // Co-locate uploads right beside central.sqlite3 by default!
+            central_url
+                .strip_prefix("sqlite://")
+                .and_then(|rest| rest.split('?').next())
+                .and_then(|p| Path::new(p).parent())
+                .map(|dir| dir.join("uploads"))
+                .unwrap_or_else(|| PathBuf::from("storage/uploads"))
+        });
+    let _ = std::fs::create_dir_all(&uploads_root);
+
     let event_log = Arc::new(EventLog::default());
     let log_for_events = Arc::clone(&event_log);
     let log_for_routes = Arc::clone(&event_log);
@@ -193,6 +228,11 @@ fn main() -> ExitCode {
                 .connections
                 .insert("central".into(), ConnectionConfig::new(central_url.clone()));
 
+            // Tenant-isolated file storage disk (`tenants/{id}/...`).
+            cfg.filesystems.default = "uploads".into();
+            cfg.filesystems
+                .add_disk("uploads", LocalDisk::new(uploads_root.clone()));
+
             // Sync queue so dispatched jobs execute immediately in this single-process starter.
             cfg.queue.default = "sync".into();
         })
@@ -202,6 +242,7 @@ fn main() -> ExitCode {
         .with_tenancy_using(|t| {
             t.central_connection("central")
                 .auto_create(false)
+                .cleanup_storage_disk("uploads")
                 .create_table("invoices", |table| {
                     table.id();
                     table.string("label").unique();
@@ -222,6 +263,11 @@ fn main() -> ExitCode {
             events.listen(move |ev: Event<TenantEntered>| {
                 let l = Arc::clone(&l);
                 async move { l.push("TenantEntered", ev.tenant.clone()) }
+            });
+            let l = Arc::clone(&log_for_events);
+            events.listen(move |ev: Event<TenantExited>| {
+                let l = Arc::clone(&l);
+                async move { l.push("TenantExited", ev.tenant.clone()) }
             });
             let l = Arc::clone(&log_for_events);
             events.listen(move |ev: Event<TenantMigrated>| {
@@ -385,6 +431,128 @@ fn main() -> ExitCode {
                         Ok::<_, laravel::Error>(Json(serde_json::json!({
                             "tenant": tenant,
                             "saved": req.value,
+                        })))
+                    },
+                );
+
+                // Tenant-scoped file storage (`TenantedStorage`: auto-prefixed under `tenants/{id}/`)
+                r.get("/api/storage", |tenant: Tenant| async move {
+                    let disk = laravel_tenanted::storage()?;
+                    let mut paths = disk.all_files("").await.unwrap_or_default();
+                    paths.sort();
+                    let mut files = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let bytes = disk.get(&path).await.unwrap_or_default();
+                        let preview = String::from_utf8_lossy(&bytes).to_string();
+                        let physical = disk.resolve_path(&path).unwrap_or_default();
+                        files.push(serde_json::json!({
+                            "path": path,
+                            "physical": physical,
+                            "size": bytes.len(),
+                            "content": preview,
+                        }));
+                    }
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({
+                        "tenant": tenant,
+                        "prefix": disk.root_prefix(),
+                        "files": files,
+                    })))
+                });
+
+                r.post(
+                    "/api/storage",
+                    |tenant: Tenant, Valid(req): Valid<PutFileReq>| async move {
+                        let disk = laravel_tenanted::storage()?;
+                        let physical = match disk.resolve_path(&req.path) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return Ok::<_, laravel::Error>((
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({
+                                        "tenant": tenant,
+                                        "blocked": true,
+                                        "error": err.to_string(),
+                                    })),
+                                ));
+                            }
+                        };
+                        disk.put(&req.path, req.content.clone()).await?;
+                        Ok((
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "tenant": tenant,
+                                "path": req.path,
+                                "physical": physical,
+                                "size": req.content.len(),
+                            })),
+                        ))
+                    },
+                );
+
+                r.delete(
+                    "/api/storage/{name}",
+                    |tenant: Tenant, Params(p): Params<FilePathParam>| async move {
+                        let disk = laravel_tenanted::storage()?;
+                        disk.delete(&p.name).await?;
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({
+                            "tenant": tenant,
+                            "deleted": p.name,
+                        })))
+                    },
+                );
+
+                // 1-click LRU Scale Burst: provisions & queries 20 temporary tenants through the
+                // bounded LRU pool so visitors can watch `TenantEvicted` and open/idle states live!
+                r.post(
+                    "/api/scale-burst",
+                    |tenants: Inject<laravel_tenanted::TenantManager>| async move {
+                        let t0 = Instant::now();
+                        let before_evictions = tenants.stats().total_evictions;
+                        let mut created = 0usize;
+                        for i in 1..=20 {
+                            let slug = format!("burst-{i:02}");
+                            if !tenants.exists(&slug)? {
+                                tenants.create(&slug).await?;
+                                created += 1;
+                            }
+                            let label = format!("BURST-{i:02}");
+                            tenants
+                                .run(&slug, async {
+                                    if Invoice::query().count().await? == 0 {
+                                        create!(Invoice {
+                                            label,
+                                            cents: (i as i64) * 500,
+                                            receipt_sent: 0,
+                                        })
+                                        .await?;
+                                    }
+                                    Ok(())
+                                })
+                                .await?;
+                        }
+                        let stats = tenants.stats();
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({
+                            "burst_tenants": 20,
+                            "newly_created": created,
+                            "elapsed_ms": t0.elapsed().as_millis(),
+                            "evictions_triggered": stats.total_evictions.saturating_sub(before_evictions),
+                            "pool": stats,
+                        })))
+                    },
+                );
+
+                r.delete(
+                    "/api/scale-burst",
+                    |tenants: Inject<laravel_tenanted::TenantManager>| async move {
+                        let mut deleted = 0usize;
+                        for tid in tenants.list_tenants()? {
+                            if tid.starts_with("burst-") && tenants.delete(&tid).await.is_ok() {
+                                deleted += 1;
+                            }
+                        }
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({
+                            "deleted": deleted,
+                            "pool": tenants.stats(),
                         })))
                     },
                 );

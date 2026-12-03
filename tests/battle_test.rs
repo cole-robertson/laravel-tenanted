@@ -755,3 +755,139 @@ async fn tenanted_storage_isolates_files_blocks_traversal_and_cleans_up_on_delet
     })
     .await;
 }
+
+#[tokio::test]
+async fn session_org_switcher_routes_web_requests_to_selected_org() {
+    let tmp = TempTenants::new();
+    let tpl = tmp.config().url_template;
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_config(|cfg, _| {
+            cfg.app.key = Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
+        })
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .session("active_org")
+                .create_table("battle_items", |table| {
+                    table.id();
+                    table.string("label").unique();
+                    table.string("note").nullable();
+                });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|r| {
+                r.get("/csrf", |session: laravel::session::Session| async move {
+                    Json(serde_json::json!({ "token": session.token() }))
+                });
+                r.post(
+                    "/orgs/switch/{org}",
+                    |params: laravel::routing::Params<std::collections::HashMap<String, String>>,
+                     session: laravel::session::Session| async move {
+                        let org = params.get("org").cloned().unwrap_or_default();
+                        session.put("active_org", &org);
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({ "switched_to": org })))
+                    },
+                );
+                r.get("/dashboard", |tenant: Tenant| async move {
+                    let items: Vec<BattleItem> = BattleItem::query().get().await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({
+                        "org": tenant.into_inner(),
+                        "labels": items.into_iter().map(|i| i.label).collect::<Vec<_>>(),
+                    })))
+                });
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        laravel_tenanted::using_tenant("acme", async {
+            create!(BattleItem {
+                label: "ACME-DASH".to_string(),
+                note: None::<&str>,
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        laravel_tenanted::using_tenant("globex", async {
+            create!(BattleItem {
+                label: "GLOBEX-DASH".to_string(),
+                note: None::<&str>,
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+
+    let extract_cookies = |headers: &laravel::axum::http::HeaderMap| -> String {
+        headers
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    // 1. Before selecting an org, `/dashboard` fails closed with 400 MissingTenant.
+    app.get("/dashboard")
+        .header("accept", "application/json")
+        .await
+        .assert_status(400);
+
+    // 2. Start a real signed Laravel session + switch to `acme`, then query `/dashboard`.
+    let csrf_res = app.get("/csrf").header("accept", "application/json").await;
+    csrf_res.assert_ok();
+    let csrf_token = csrf_res.json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cookie0 = extract_cookies(csrf_res.headers());
+
+    let sw1 = app
+        .post("/orgs/switch/acme")
+        .header("cookie", &cookie0)
+        .header("x-csrf-token", &csrf_token)
+        .header("accept", "application/json")
+        .await;
+    sw1.assert_ok().assert_json_path("switched_to", "acme");
+    let cookie1 = {
+        let c = extract_cookies(sw1.headers());
+        if c.is_empty() { cookie0 } else { c }
+    };
+
+    app.get("/dashboard")
+        .header("cookie", &cookie1)
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("org", "acme")
+        .assert_json_path("labels", serde_json::json!(["ACME-DASH"]));
+
+    // 3. Switch the exact same session to `globex` (user or super-admin org switcher!).
+    let sw2 = app
+        .post("/orgs/switch/globex")
+        .header("cookie", &cookie1)
+        .header("x-csrf-token", &csrf_token)
+        .header("accept", "application/json")
+        .await;
+    sw2.assert_ok().assert_json_path("switched_to", "globex");
+    let cookie2 = {
+        let c = extract_cookies(sw2.headers());
+        if c.is_empty() { cookie1 } else { c }
+    };
+
+    app.get("/dashboard")
+        .header("cookie", &cookie2)
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("org", "globex")
+        .assert_json_path("labels", serde_json::json!(["GLOBEX-DASH"]));
+}

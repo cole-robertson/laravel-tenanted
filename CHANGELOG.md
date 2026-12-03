@@ -2,6 +2,13 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.1.3] - 2026-12-03
+
+### Added
+- **Session-based org switcher support**: `t.session("active_org")` on `TenancyBuilder` and `TenantedServiceProvider::resolve_from_session("active_org")` + `.on_web_middleware()`, automatically attaching `ResolveTenantMiddleware` to the `web` middleware group (after `StartSession`) so signed Laravel sessions work seamlessly for Inertia / React org switchers and super-admin workspace switching.
+- Complete Inertia + React starter kit guide ([`docs/inertia-org-switcher.md`](docs/inertia-org-switcher.md)).
+- Upgraded `examples/deployable-saas` with interactive `TenantedStorage` panel, 1-click 20-tenant LRU Scale Burst lever, timestamped & filterable lifecycle event stream (`Lifecycle` / `All` / `Evictions`), and fixed `1280px` sticky sidebar layout.
+
 ## [0.1.2] - 2026-12-03
 
 ### Added

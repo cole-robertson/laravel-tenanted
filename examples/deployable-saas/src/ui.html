@@ -143,16 +143,41 @@
   .main { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
   @media (max-width: 1280px) {
     .shell { grid-template-columns: 250px minmax(0, 1fr); }
-    .inspector { grid-column: 1 / -1; position: static; max-height: none; }
+    .inspector { grid-column: 2; position: static; max-height: none; }
   }
   @media (max-width: 860px) {
     .shell { grid-template-columns: 1fr; padding: 16px; gap: 16px; }
     .sidebar { position: static; max-height: none; }
+    .inspector { grid-column: 1; }
     .topbar-inner { padding: 10px 16px; }
     .brand-sub, .brand-sep, .version { display: none; }
     .links a span { display: none; }
     .links a { padding: 6px 8px; }
   }
+
+  .burst-row { display: flex; gap: 6px; margin-top: 10px; }
+  .burst-row .btn { flex: 1; justify-content: center; }
+  .ev-filters { display: flex; gap: 4px; }
+  .ev-filter {
+    font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 5px;
+    border: 1px solid var(--line); background: transparent; color: var(--text-3); cursor: pointer;
+  }
+  .ev-filter:hover { color: var(--text); border-color: var(--line-strong); }
+  .ev-filter.active { color: var(--text); background: var(--panel-2); border-color: var(--line-strong); }
+  .ev-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .ev-time { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); flex: none; }
+  .ev[data-k="TenantExited"] .ev-dot { background: var(--text-3); }
+  .file-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; max-height: 160px; overflow-y: auto; }
+  .file-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border-radius: var(--radius-sm); background: var(--inset); border: 1px solid var(--line);
+    font-size: 12px;
+  }
+  .file-meta { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .file-path { font-family: var(--mono); font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-prev { font-family: var(--mono); font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .storage-form { display: grid; grid-template-columns: 120px minmax(0, 1fr) auto; gap: 8px; margin-top: 10px; }
+  @media (max-width: 600px) { .storage-form { grid-template-columns: 1fr; } }
 
   /* ---------- Section primitives ---------- */
   .eyebrow {
@@ -453,7 +478,7 @@
   <aside class="sidebar" aria-label="Workspaces">
     <section>
       <div class="eyebrow"><span>Workspaces</span><span class="mono" id="tenantCount">0</span></div>
-      <div class="ws-list" id="tenantList" role="list"></div>
+      <div class="ws-list" id="tenantList" role="list" style="max-height:270px;overflow-y:auto"></div>
       <form class="new-ws" id="newTenantForm" autocomplete="off" novalidate>
         <label for="newTenant" class="sr-only">New tenant slug</label>
         <input class="input mono" id="newTenant" placeholder="new-tenant" spellcheck="false" autocapitalize="off" />
@@ -466,6 +491,11 @@
       <div class="eyebrow"><span>Connection pool</span><span class="mono" id="poolText">0 / 0</span></div>
       <div class="meter" role="progressbar" aria-label="Open tenant connections" id="poolMeterWrap" aria-valuemin="0"><i id="poolMeter" style="width:0%"></i></div>
       <div class="kv"><span>LRU evictions</span><b id="poolEvict">0</b></div>
+      <div class="burst-row">
+        <button class="btn btn-ghost btn-sm" type="button" id="burstBtn" title="Provision &amp; query 20 tenants through the bounded LRU pool">Burst 20 tenants</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="cleanBurstBtn" title="Delete burst-* workspaces" style="display:none">Clean burst</button>
+      </div>
+      <div class="hint" id="burstHint" aria-live="polite"></div>
     </section>
 
     <section>
@@ -545,28 +575,24 @@
         </div>
       </section>
 
-      <!-- Central explainer / quick stats -->
-      <section class="panel" aria-labelledby="isoTitle">
+      <!-- Tenant-scoped File Storage -->
+      <section class="panel" aria-labelledby="storageTitle">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title" id="isoTitle">Where the data lives</h2>
-            <p class="panel-desc">Tenant data and shared data sit in different databases.</p>
+            <h2 class="panel-title" id="storageTitle">File storage <span class="tag">TenantedStorage</span></h2>
+            <p class="panel-desc">Every path is prefixed under <code>tenants/{id}/</code> and traversal (<code>..</code>) is blocked.</p>
           </div>
         </div>
-        <div class="panel-body" style="display:flex;flex-direction:column;gap:10px">
-          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
-            <span>Invoice</span><span class="tag accent" id="isoTenantPath">tenants/—/main.sqlite3</span>
-          </div>
-          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
-            <span>workspace_banner</span><span class="tag accent" id="isoCacheNs">tenant:—:*</span>
-          </div>
-          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
-            <span>BillingPlan</span><span class="tag">central.sqlite3</span>
-          </div>
-          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
-            <span>SendInvoiceReceipt</span><span class="tag">TenantQueueMiddleware</span>
-          </div>
-          <p class="panel-desc" style="margin:2px 0 0">Switch workspaces in the sidebar: the highlighted values change, the central row stays the same.</p>
+        <div class="panel-body">
+          <div class="key-line" id="storagePrefix">tenants/<mark>—</mark>/</div>
+          <form class="storage-form" id="storageForm" autocomplete="off" novalidate>
+            <input class="input mono" id="storagePath" placeholder="notes.txt" value="notes.txt" spellcheck="false" />
+            <input class="input" id="storageContent" placeholder="Confidential tenant note…" />
+            <button class="btn btn-primary" type="submit" id="storageSave">Write</button>
+          </form>
+          <div class="hint" id="storageHint" aria-live="polite"></div>
+          <div class="file-list" id="storageList"><div class="ws-empty">No files yet.</div></div>
+          <button class="btn btn-ghost btn-sm" type="button" id="storageTraversalBtn" style="margin-top:8px">Test <code>../other/secret.txt</code> traversal</button>
         </div>
       </section>
     </div>
@@ -601,7 +627,11 @@
     <section class="term">
       <div class="term-head">
         <div class="term-title"><span class="live" aria-hidden="true"></span>Lifecycle events</div>
-        <span class="mono" style="font-size:11px;color:var(--text-3)">laravel::event</span>
+        <div class="ev-filters" id="evFilters" role="tablist" aria-label="Filter lifecycle events">
+          <button type="button" class="ev-filter active" data-evf="lifecycle">Lifecycle</button>
+          <button type="button" class="ev-filter" data-evf="all">All</button>
+          <button type="button" class="ev-filter" data-evf="evictions">Evictions</button>
+        </div>
       </div>
       <div class="events" id="eventsList" aria-live="polite"><div class="term-empty">Waiting for events…</div></div>
     </section>
@@ -620,6 +650,8 @@
     active: null,
     overview: null,
     invoices: [],
+    files: [],
+    evFilter: 'lifecycle',
     confirmDelete: false,
     history: [],
     selected: 0,
@@ -798,6 +830,8 @@
     $('poolMeterWrap').setAttribute('aria-valuemax', String(max));
     $('poolMeterWrap').setAttribute('aria-valuenow', String(open));
     $('poolEvict').textContent = Number(p.total_evictions) || 0;
+    var hasBurst = tenants.some(function (t) { return t.indexOf('burst-') === 0; });
+    $('cleanBurstBtn').style.display = hasBurst ? '' : 'none';
 
     var plans = ov.central_plans || [];
     $('plansList').innerHTML = plans.length ? plans.map(function (pl) {
@@ -805,12 +839,21 @@
     }).join('') : '<div class="ws-empty">No plans.</div>';
   }
 
+  function fmtEvTime(tsMs) {
+    if (!tsMs) return '';
+    try { return new Date(tsMs).toLocaleTimeString([], { hour12: false }); } catch (e) { return ''; }
+  }
+
   function renderEvents() {
-    var events = (state.overview && state.overview.events) || [];
-    var keyOf = function (e) { return e.kind + '|' + e.detail; };
+    var allEvents = (state.overview && state.overview.events) || [];
+    var events = allEvents.filter(function (e) {
+      if (state.evFilter === 'evictions') return e.kind === 'TenantEvicted';
+      if (state.evFilter === 'lifecycle') return e.kind !== 'TenantEntered' && e.kind !== 'TenantExited';
+      return true;
+    });
+    var keyOf = function (e) { return e.kind + '|' + e.detail + '|' + (e.ts_ms || ''); };
     var fresh = 0;
     if (state.seenEvents) {
-      // events are newest-first; count how many precede the previously newest entry.
       var idx = events.findIndex(function (e) { return keyOf(e) === state.seenEvents; });
       fresh = idx === -1 ? Math.min(events.length, 3) : idx;
     }
@@ -818,9 +861,21 @@
     $('eventsList').innerHTML = events.length ? events.map(function (e, i) {
       return '<div class="ev' + (i < fresh ? ' new' : '') + '" data-k="' + esc(e.kind) + '">' +
         '<span class="ev-dot" aria-hidden="true"></span>' +
-        '<div style="min-width:0"><div class="ev-kind">' + esc(e.kind) + '</div><div class="ev-detail">' + esc(e.detail) + '</div></div></div>';
-    }).join('') : '<div class="term-empty">No lifecycle events yet.</div>';
+        '<div style="min-width:0;flex:1"><div class="ev-row-top"><span class="ev-kind">' + esc(e.kind) + '</span><span class="ev-time">' + esc(fmtEvTime(e.ts_ms)) + '</span></div>' +
+        '<div class="ev-detail">' + esc(e.detail) + '</div></div></div>';
+    }).join('') : '<div class="term-empty">' + (state.evFilter === 'evictions' ? 'No LRU evictions yet — click "Burst 20 tenants" to trigger evictions live.' : 'No matching events yet — create a workspace or click "Burst 20 tenants".') + '</div>';
   }
+
+  $('evFilters').addEventListener('click', function (ev) {
+    var b = ev.target.closest('[data-evf]');
+    if (!b) return;
+    state.evFilter = b.getAttribute('data-evf');
+    $('evFilters').querySelectorAll('.ev-filter').forEach(function (el) {
+      el.classList.toggle('active', el === b);
+    });
+    state.seenEvents = null;
+    renderEvents();
+  });
 
   function renderHeader() {
     var t = state.active;
@@ -831,11 +886,10 @@
     var st = $('activeState');
     st.className = 'pill' + (open ? ' ok' : '');
     st.textContent = open ? 'pool: open' : 'pool: idle';
-    $('isoTenantPath').textContent = t ? dbPath(t) : '—';
-    $('isoCacheNs').textContent = 'tenant:' + (t || '—') + ':*';
     $('cacheKey').innerHTML = 'tenant:<mark>' + esc(t || '—') + '</mark>:workspace_banner';
+    $('storagePrefix').innerHTML = 'tenants/<mark>' + esc(t || '—') + '</mark>/';
     renderDeleteZone();
-    ['invSubmit', 'cacheSave', 'cachePeekBtn', 'refreshInv'].forEach(function (id) { $(id).disabled = !t; });
+    ['invSubmit', 'cacheSave', 'cachePeekBtn', 'refreshInv', 'storageSave', 'storageTraversalBtn'].forEach(function (id) { $(id).disabled = !t; });
     renderLab();
   }
 
@@ -899,6 +953,30 @@
     }
   }
 
+  async function loadStorage() {
+    if (!state.active) { state.files = []; renderStorage(); return; }
+    var tenant = state.active;
+    var r = await api('GET', '/api/storage');
+    if (tenant !== state.active) return;
+    state.files = r.ok && r.json && Array.isArray(r.json.files) ? r.json.files : [];
+    renderStorage();
+  }
+
+  function renderStorage() {
+    var el = $('storageList');
+    if (!state.active) { el.innerHTML = '<div class="ws-empty">Select a workspace.</div>'; return; }
+    if (!state.files.length) {
+      el.innerHTML = '<div class="ws-empty">No files in <code>tenants/' + esc(state.active) + '/</code> yet.</div>';
+      return;
+    }
+    el.innerHTML = state.files.map(function (f) {
+      return '<div class="file-item">' +
+        '<div class="file-meta"><span class="file-path" title="' + esc(f.physical) + '">' + esc(f.path) + ' <span style="color:var(--text-3);font-weight:400">(' + esc(f.size) + ' B)</span></span>' +
+        '<span class="file-prev">' + esc(f.content) + '</span></div>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-delfile="' + esc(f.path) + '">Delete</button></div>';
+    }).join('');
+  }
+
   async function selectTenant(t) {
     if (t === state.active) return;
     state.active = t;
@@ -907,16 +985,17 @@
     $('cachePeek').innerHTML = '';
     clearInvoiceErrors();
     $('cacheHint').textContent = '';
+    $('storageHint').textContent = '';
     renderSidebar();
     renderHeader();
-    await Promise.all([loadInvoices(), loadCache()]);
+    await Promise.all([loadInvoices(), loadCache(), loadStorage()]);
     await loadOverview({ silent: true });
   }
 
   async function refreshAll() {
     await loadOverview();
     renderHeader();
-    await Promise.all([loadInvoices(), loadCache()]);
+    await Promise.all([loadInvoices(), loadCache(), loadStorage()]);
     await loadOverview({ silent: true });
   }
 
@@ -1086,6 +1165,76 @@
     loadOverview({ silent: true });
   }
   $('cachePeekBtn').addEventListener('click', peekCache);
+
+  // ---------- events: storage & LRU scale burst ----------
+  $('storageForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    if (!state.active) return;
+    var path = $('storagePath').value.trim(), content = $('storageContent').value, hint = $('storageHint');
+    if (!path || !content.trim()) { hint.className = 'hint err'; hint.textContent = 'Enter a filename and content.'; return; }
+    var r = await api('POST', '/api/storage', { body: { path: path, content: content } });
+    if (r.ok && r.json) {
+      $('storageContent').value = '';
+      hint.className = 'hint ok';
+      hint.textContent = 'Saved to ' + r.json.physical;
+      await loadStorage();
+    } else {
+      hint.className = 'hint err';
+      hint.textContent = (r.json && r.json.error) || errMessage(r);
+    }
+  });
+
+  $('storageList').addEventListener('click', async function (ev) {
+    var b = ev.target.closest('[data-delfile]');
+    if (!b) return;
+    var name = b.getAttribute('data-delfile');
+    var r = await api('DELETE', '/api/storage/' + encodeURIComponent(name));
+    if (r.ok) toast('Deleted ' + name);
+    await loadStorage();
+  });
+
+  $('storageTraversalBtn').addEventListener('click', async function () {
+    if (!state.active) return;
+    var hint = $('storageHint');
+    var r = await api('POST', '/api/storage', { body: { path: '../other/secret.txt', content: 'escaped' } });
+    if (r.status === 400 && r.json && r.json.blocked) {
+      hint.className = 'hint ok';
+      hint.textContent = 'Blocked (HTTP 400): ' + r.json.error;
+      toast('Storage traversal blocked (400)');
+    } else {
+      hint.className = 'hint err';
+      hint.textContent = 'Unexpected status ' + r.status;
+    }
+  });
+
+  $('burstBtn').addEventListener('click', async function () {
+    var btn = this, hint = $('burstHint');
+    btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Bursting…';
+    var r = await api('POST', '/api/scale-burst', { tenant: null });
+    btn.disabled = false; btn.textContent = 'Burst 20 tenants';
+    if (r.ok && r.json) {
+      hint.className = 'hint ok';
+      hint.textContent = '20 tenants in ' + r.json.elapsed_ms + 'ms · ' + r.json.evictions_triggered + ' LRU evictions';
+      toast('20 tenants burst complete (' + r.json.evictions_triggered + ' evictions)');
+      await loadOverview({ silent: true });
+    } else {
+      hint.className = 'hint err';
+      hint.textContent = errMessage(r);
+    }
+  });
+
+  $('cleanBurstBtn').addEventListener('click', async function () {
+    var btn = this, hint = $('burstHint');
+    btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
+    var r = await api('DELETE', '/api/scale-burst', { tenant: null });
+    btn.disabled = false; btn.textContent = 'Clean burst';
+    if (r.ok && r.json) {
+      hint.className = 'hint';
+      hint.textContent = 'Cleaned ' + r.json.deleted + ' burst workspaces';
+      toast('Deleted ' + r.json.deleted + ' burst workspaces');
+      await refreshAll();
+    }
+  });
 
   // ---------- security lab ----------
   var PROOFS = [

@@ -26,6 +26,7 @@ use crate::middleware::ResolveTenantMiddleware;
 pub struct TenantedServiceProvider {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
+    web_middleware_group: bool,
     register_commands: bool,
     register_cache_driver: bool,
     trust_subdomain_hosts: bool,
@@ -37,6 +38,7 @@ impl TenantedServiceProvider {
         Self {
             config,
             middleware: None,
+            web_middleware_group: false,
             register_commands: true,
             register_cache_driver: true,
             trust_subdomain_hosts: true,
@@ -75,6 +77,28 @@ impl TenantedServiceProvider {
         F: Fn(&laravel::http::Request) -> Option<String> + Send + Sync + 'static,
     {
         self.middleware = Some(ResolveTenantMiddleware::custom(resolver).optional());
+        self
+    }
+
+    /// Resolve tenants from a signed Laravel session key (e.g. `"active_org"`), automatically
+    /// attaching the middleware to the `web` middleware group so it runs AFTER `StartSession`
+    /// (ideal for Inertia / web org switchers and super-admin workspace switching).
+    pub fn resolve_from_session(mut self, session_key: impl Into<String>) -> Self {
+        let key = session_key.into();
+        self.middleware = Some(
+            ResolveTenantMiddleware::custom(move |req| {
+                req.session().ok()?.get::<String>(&key)
+            })
+            .optional(),
+        );
+        self.web_middleware_group = true;
+        self
+    }
+
+    /// Attach `ResolveTenantMiddleware` to the `web` middleware group (running after `StartSession`
+    /// and cookie encryption) instead of the global middleware stack.
+    pub fn on_web_middleware(mut self) -> Self {
+        self.web_middleware_group = true;
         self
     }
 
@@ -124,7 +148,14 @@ impl ServiceProvider for TenantedServiceProvider {
                 }
                 app.middleware().trust_hosts(hosts);
             }
-            app.middleware().append(mw.clone());
+            if self.web_middleware_group {
+                let mw_clone = mw.clone();
+                app.middleware().web(move |web| {
+                    web.append(mw_clone);
+                });
+            } else {
+                app.middleware().append(mw.clone());
+            }
         }
 
         if self.register_commands {

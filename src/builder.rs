@@ -48,6 +48,7 @@ use crate::provider::TenantedServiceProvider;
 pub struct TenancyBuilder {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
+    web_middleware_group: bool,
     auto_cache: bool,
     set_default_cache: bool,
     allow_untenanted_cache: bool,
@@ -97,6 +98,7 @@ impl TenancyBuilder {
         Self {
             config,
             middleware: Some(mw),
+            web_middleware_group: false,
             auto_cache: true,
             set_default_cache: true,
             allow_untenanted_cache: false,
@@ -170,6 +172,28 @@ impl TenancyBuilder {
     /// Resolve tenants from a specific HTTP header (e.g. `"x-tenant-id"` or `"x-workspace-id"`).
     pub fn header(&mut self, header_name: impl Into<String>) -> &mut Self {
         self.middleware = Some(ResolveTenantMiddleware::with_header(header_name).optional());
+        self
+    }
+
+    /// Resolve tenants from a signed Laravel session key (e.g. `"active_org"`), automatically
+    /// attaching to the `web` middleware group (after `StartSession`) — ideal for Inertia / React
+    /// org & account switchers and super-admin workspace switching!
+    pub fn session(&mut self, session_key: impl Into<String>) -> &mut Self {
+        let key = session_key.into();
+        self.middleware = Some(
+            ResolveTenantMiddleware::custom(move |req| {
+                req.session().ok()?.get::<String>(&key)
+            })
+            .optional(),
+        );
+        self.web_middleware_group = true;
+        self
+    }
+
+    /// Attach `ResolveTenantMiddleware` to the `web` middleware group (running after `StartSession`)
+    /// instead of the global middleware stack.
+    pub fn on_web_middleware(&mut self) -> &mut Self {
+        self.web_middleware_group = true;
         self
     }
 
@@ -374,6 +398,9 @@ impl TenancyBuilder {
         let mut provider = TenantedServiceProvider::new(self.config);
         if let Some(mw) = self.middleware {
             provider = provider.with_middleware(mw);
+        }
+        if self.web_middleware_group {
+            provider = provider.on_web_middleware();
         }
         if !self.register_commands {
             provider = provider.without_commands();
