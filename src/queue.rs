@@ -62,7 +62,7 @@ impl Middleware for TenantQueueMiddleware {
         match tenant {
             Some(tid) => manager.run(&tid, next.run()).await,
             None if self.required => Err(TenantedError::NoTenant.into()),
-            None => next.run().await,
+            None => manager.without_tenant(next.run()).await,
         }
     }
 }

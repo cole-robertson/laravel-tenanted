@@ -114,17 +114,26 @@ impl ResolveTenantMiddleware {
     }
 
     /// Pure header/host extraction helper (also convenient for unit testing).
+    ///
+    /// Precedence (security-first):
+    /// 1. `<tenant>.<base_domain>` subdomain (when `base_domain` is configured and matches a
+    ///    non-ignored single-label subdomain) — prevents `X-Tenant-ID` header spoofing when
+    ///    serving requests on tenant subdomains.
+    /// 2. Configured HTTP header fallback (e.g. `X-Tenant-ID`), used when hitting the apex
+    ///    domain, an ignored subdomain (`api.*`), `localhost`, or a non-subdomain host.
     pub fn resolve_from_headers(&self, host: Option<&str>, header_val: Option<&str>) -> Option<String> {
-        if let Some(h) = header_val.map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(h.to_string());
-        }
         if let (Some(base), Some(raw_host)) = (&self.base_domain, host) {
-            let host_only = raw_host
-                .split(':')
-                .next()
-                .unwrap_or(raw_host)
-                .to_ascii_lowercase();
-            let suffix = format!(".{base}");
+            let trimmed_host = raw_host.trim();
+            // Strip `:port` without mangling bracketed IPv6 literals like `[::1]:8080`.
+            let without_port = if trimmed_host.starts_with('[') {
+                trimmed_host
+            } else {
+                trimmed_host.split(':').next().unwrap_or(trimmed_host)
+            };
+            // Normalize case and strip optional trailing FQDN dot (`acme.myapp.com.`).
+            let host_only = without_port.trim_end_matches('.').to_ascii_lowercase();
+            let base_clean = base.trim_end_matches('.').to_ascii_lowercase();
+            let suffix = format!(".{base_clean}");
             if let Some(sub) = host_only.strip_suffix(&suffix)
                 && !sub.is_empty()
                 && !sub.contains('.')
@@ -133,21 +142,58 @@ impl ResolveTenantMiddleware {
                 return Some(sub.to_string());
             }
         }
+        if let Some(h) = header_val.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(h.to_string());
+        }
         None
     }
 
-    fn resolve_request(&self, request: &laravel::http::Request) -> Option<String> {
-        if let Some(ref custom) = self.custom_resolver
-            && let Some(tid) = custom(request).filter(|s| !s.trim().is_empty())
-        {
-            return Some(tid);
+    /// Resolve the tenant identifier directly from a `laravel::http::Request`, enforcing
+    /// anti-smuggling checks (rejecting duplicate or non-ASCII `Host`/tenant headers) and
+    /// falling back to HTTP/2 `:authority` when no `Host` header is present.
+    pub fn resolve_request(
+        &self,
+        request: &laravel::http::Request,
+    ) -> Result<Option<String>, TenantedError> {
+        if let Some(ref custom) = self.custom_resolver {
+            return Ok(custom(request).filter(|s| !s.trim().is_empty()));
         }
-        let header_val = self
-            .header_name
-            .as_deref()
-            .and_then(|name| request.header(name));
-        self.resolve_from_headers(request.header("host"), header_val)
+
+        // Extract `Host` safely (reject duplicate or non-UTF-8 `Host` headers; fall back to
+        // HTTP/2 `:authority` on the request URI when no `Host` header is present).
+        let host_header = extract_single_header(request, "host")?;
+        let uri_authority = request.uri().authority().map(|a| a.as_str());
+        let host = host_header.or(uri_authority);
+
+        // Extract tenant header safely (reject duplicate header smuggling & non-UTF-8 values).
+        let header_val = match self.header_name.as_deref() {
+            Some(name) => extract_single_header(request, name)?,
+            None => None,
+        };
+
+        Ok(self.resolve_from_headers(host, header_val))
     }
+}
+
+fn extract_single_header<'a>(
+    request: &'a laravel::http::Request,
+    name: &str,
+) -> Result<Option<&'a str>, TenantedError> {
+    let mut values = request.headers().get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(TenantedError::InvalidTenantId {
+            raw: name.to_owned(),
+            reason: "duplicate header values are not allowed".into(),
+        });
+    }
+    let text = first.to_str().map_err(|_| TenantedError::InvalidTenantId {
+        raw: name.to_owned(),
+        reason: "header value must be valid ASCII".into(),
+    })?;
+    Ok(Some(text))
 }
 
 impl laravel::http::Middleware for ResolveTenantMiddleware {
@@ -156,7 +202,7 @@ impl laravel::http::Middleware for ResolveTenantMiddleware {
         request: laravel::http::Request,
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
-        let raw = self.resolve_request(&request);
+        let raw = self.resolve_request(&request)?;
         match raw {
             Some(tid) => {
                 let manager = resolve_manager().await?;

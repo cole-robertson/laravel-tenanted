@@ -66,7 +66,18 @@ impl TenancyBuilder {
     /// Start with env-driven defaults (`TenantConfig::from_env()`).
     pub fn from_env() -> Self {
         let config = TenantConfig::from_env();
-        let header = std::env::var("TENANT_HEADER").unwrap_or_else(|_| "x-tenant-id".into());
+        // `TENANT_HEADER` unset -> default `"x-tenant-id"`; explicitly empty `""` -> disabled.
+        let header = match std::env::var("TENANT_HEADER") {
+            Ok(val) => {
+                let trimmed = val.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            Err(_) => Some("x-tenant-id".into()),
+        };
         let base_domain = std::env::var("TENANT_BASE_DOMAIN")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -76,11 +87,12 @@ impl TenancyBuilder {
             Some(domain) => ResolveTenantMiddleware::with_subdomain(domain)
                 .ignore_subdomains(["www", "api", "admin"])
                 .optional(),
-            None => ResolveTenantMiddleware::with_header(header.clone()).optional(),
+            None => match &header {
+                Some(h) => ResolveTenantMiddleware::with_header(h.clone()).optional(),
+                None => ResolveTenantMiddleware::default().subdomain_only().optional(),
+            },
         };
-        if !header.trim().is_empty() {
-            mw.header_name = Some(header.trim().to_ascii_lowercase());
-        }
+        mw.header_name = header;
 
         Self {
             config,
@@ -417,9 +429,26 @@ impl WithTenancy for ApplicationBuilder {
 fn infer_base_domain_from_app_url() -> Option<String> {
     let raw = std::env::var("APP_URL").ok()?;
     let after_scheme = raw.split_once("://").map(|(_, r)| r).unwrap_or(&raw);
-    let authority = after_scheme.split('/').next()?;
-    let host = authority.split(':').next()?.trim().to_ascii_lowercase();
-    if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+    let authority = after_scheme.split(['/', '?', '#']).next()?.trim();
+    // Strip optional `user:pass@` userinfo.
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    // Reject bracketed IPv6 literals (`[::1]:8000`).
+    if host_port.starts_with('[') {
+        return None;
+    }
+    let host = host_port
+        .split(':')
+        .next()?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
         None
     } else {
         Some(host)

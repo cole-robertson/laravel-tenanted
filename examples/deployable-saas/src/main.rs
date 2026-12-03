@@ -3,7 +3,6 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use laravel::config::cache::StoreConfig;
 use laravel::config::database::ConnectionConfig;
 use laravel::container::{Container, Inject, Registrar};
 use laravel::event::Event;
@@ -15,8 +14,8 @@ use laravel::routing::Params;
 use laravel::time::ToSpan;
 use laravel::validation::Valid;
 use laravel_tenanted::{
-    ResolveTenantMiddleware, Tenant, TenantConfig, TenantCreated, TenantDeleted, TenantEntered,
-    TenantEvicted, TenantMigrated, TenantQueueMiddleware, TenantedError, TenantedServiceProvider,
+    Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantEvicted, TenantMigrated,
+    TenantQueueMiddleware, TenantedError, WithTenancy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -183,35 +182,6 @@ fn main() -> ExitCode {
         .unwrap_or_else(|_| "sqlite://storage/central.sqlite3?mode=rwc".into());
     ensure_sqlite_parent(&central_url);
 
-    let tenant_template = std::env::var("TENANT_DATABASE_URL_TEMPLATE")
-        .unwrap_or_else(|_| "sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc".into());
-
-    let base_domain =
-        std::env::var("TENANT_BASE_DOMAIN").unwrap_or_else(|_| "myapp.test".into());
-
-    let max_open: usize = std::env::var("TENANT_MAX_OPEN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
-
-    let tenancy_config = TenantConfig::new(tenant_template)
-        .central_connection("central")
-        .require_tenant()
-        .auto_create(false)
-        .max_open_tenants(max_open)
-        .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
-            Box::pin(async move {
-                tx.schema()
-                    .create("invoices", |table| {
-                        table.id();
-                        table.string("label").unique();
-                        table.big_integer("cents");
-                        table.big_integer("receipt_sent").default(0);
-                    })
-                    .await
-            })
-        });
-
     let event_log = Arc::new(EventLog::default());
     let log_for_events = Arc::clone(&event_log);
     let log_for_routes = Arc::clone(&event_log);
@@ -223,23 +193,23 @@ fn main() -> ExitCode {
                 .connections
                 .insert("central".into(), ConnectionConfig::new(central_url.clone()));
 
-            // Use the built-in fail-closed `"tenanted"` cache driver!
-            cfg.cache.default = "tenanted".into();
-            cfg.cache
-                .stores
-                .insert("tenanted".into(), StoreConfig::custom("tenanted").into());
-
             // Sync queue so dispatched jobs execute immediately in this single-process starter.
             cfg.queue.default = "sync".into();
         })
-        .with_providers(move |providers| {
-            providers.add(
-                TenantedServiceProvider::new(tenancy_config.clone()).with_middleware(
-                    ResolveTenantMiddleware::with_subdomain(base_domain.clone())
-                        .ignore_subdomains(["www", "api", "admin"])
-                        .optional(),
-                ),
-            );
+        // Automagic 1-line tenancy: reads TENANT_DATABASE_URL_TEMPLATE, TENANT_BASE_DOMAIN,
+        // TENANT_MAX_OPEN, arms fail-closed `require_tenant()`, wires `ResolveTenantMiddleware` +
+        // `TrustHosts`, registers `"tenanted"` cache as default, and registers all 5 `tenant:*` commands!
+        .with_tenancy_using(|t| {
+            t.central_connection("central")
+                .auto_create(false)
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label").unique();
+                    table.big_integer("cents");
+                    table.big_integer("receipt_sent").default(0);
+                });
+        })
+        .with_providers(|providers| {
             providers.add(DemoBootstrapProvider);
         })
         .with_events(move |events, _| {

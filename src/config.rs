@@ -14,7 +14,7 @@ use crate::error::{TenantedError, sanitize_tenant_id};
 pub type MigrationFuture<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
 
 /// Transactional migration callback taking `&mut laravel::db::AnyTransaction<'_>` so you can use
-/// `tx.schema().create(...)`, `tx.schema().table(...)`, or `tx.query(...)` with full Laravel
+/// `tx.schema().create(...)`, `tx.schema().alter(...)`, or `tx.query(...)` with full Laravel
 /// schema blueprints.
 pub type MigrationFn =
     Arc<dyn for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync>;

@@ -7,7 +7,7 @@ use laravel::container::{Container, Registrar};
 use laravel::db::DatabaseManager;
 use laravel::foundation::ServiceProvider;
 
-use crate::cache::{TenantedCacheSettings, TenantedCacheStore};
+use crate::cache::{TenantCacheEpochs, TenantedCacheSettings, TenantedCacheStore};
 use crate::commands;
 use crate::config::TenantConfig;
 use crate::manager::{TenantManager, set_global_manager};
@@ -131,12 +131,18 @@ impl ServiceProvider for TenantedServiceProvider {
             commands::register(app.commands());
         }
 
+        let cache_epochs = Arc::new(TenantCacheEpochs::new());
+
         if self.register_cache_driver {
             let default_ctx_key = self.config.context_key.clone();
+            let driver_epochs = Arc::clone(&cache_epochs);
             app.cache().extend("tenanted", move |_app, definition| {
                 let ctx_key = default_ctx_key.clone();
+                let epochs = Arc::clone(&driver_epochs);
                 async move {
-                    let mut store = TenantedCacheStore::memory().context_key(ctx_key);
+                    let mut store = TenantedCacheStore::memory()
+                        .with_epochs(epochs)
+                        .context_key(ctx_key);
                     if let Ok(settings) = definition.settings::<TenantedCacheSettings>() {
                         store = store.context_key(settings.context_key.clone());
                         if settings.allow_landlord {
@@ -151,9 +157,10 @@ impl ServiceProvider for TenantedServiceProvider {
         let cfg = self.config.clone();
         app.singleton(move |container: Container| {
             let cfg = cfg.clone();
+            let epochs = Arc::clone(&cache_epochs);
             async move {
                 let db: Arc<DatabaseManager> = container.resolve::<DatabaseManager>().await?;
-                Ok(TenantManager::new(db, cfg))
+                Ok(TenantManager::new_with_cache_epochs(db, cfg, epochs))
             }
         });
     }
@@ -174,8 +181,17 @@ fn extract_url_host(raw_url: &str) -> Option<String> {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(raw_url);
-    let authority = after_scheme.split('/').next()?;
-    let host = authority.split(':').next()?.trim();
+    let authority = after_scheme.split(['/', '?', '#']).next()?.trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        let ipv6 = &host_port[1..end];
+        return (!ipv6.is_empty()).then(|| ipv6.to_ascii_lowercase());
+    }
+    let host = host_port.split(':').next()?.trim().trim_end_matches('.');
     if host.is_empty() {
         None
     } else {

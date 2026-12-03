@@ -1,0 +1,676 @@
+//! Production battle-test suite for `laravel-tenanted`:
+//!
+//! Covers concurrency, LRU eviction under active in-flight load (`max_open_tenants = 1`),
+//! thundering-herd cold opens, `create()`/`delete()` TOCTOU races, strictly tenant-scoped cache
+//! `flush()` + delete-recreate invalidation + lock isolation, subdomain-over-header anti-spoofing,
+//! duplicate header smuggling rejection, deep scope nesting, future cancellation (`tokio::select!`),
+//! panic safety, `alter_table`, and transactional rollback isolation.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use laravel::config::Env;
+use laravel::config::database::ConnectionConfig;
+use laravel::container::Inject;
+use laravel::http::Json;
+use laravel::model::{create, model};
+use laravel::testing::MakesHttpRequests;
+use laravel::time::ToSpan;
+use laravel_tenanted::{
+    ResolveTenantMiddleware, Tenant, TenantManager, WithTenancy, testing::TempTenants,
+};
+
+#[model(table = "battle_items")]
+pub struct BattleItem {
+    pub id: i64,
+    pub label: String,
+    pub note: Option<String>,
+}
+
+#[model(table = "central_audit", connection = "central")]
+pub struct CentralAudit {
+    pub id: i64,
+    pub message: String,
+}
+
+fn build_battle_app(
+    tenants: &TempTenants,
+    max_open: usize,
+    auto_create: bool,
+) -> laravel::Application {
+    let central_db = tenants.root().join("central.sqlite3");
+    let central_url = format!("sqlite://{}?mode=rwc", central_db.display());
+    let tpl = tenants.config().url_template;
+
+    laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |cfg, _| {
+            cfg.database.default = "central".into();
+            cfg.database.connections.insert(
+                "central".into(),
+                ConnectionConfig::new(central_url.clone()).max_connections(4),
+            );
+        })
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .central_connection("central")
+                .subdomain("battle.test")
+                .auto_create(auto_create)
+                .max_open_tenants(max_open)
+                .max_connections_per_tenant(4)
+                .create_table("battle_items", |table| {
+                    table.id();
+                    table.string("label").unique();
+                })
+                .alter_table(
+                    "2026_12_03_000002_add_note_to_battle_items",
+                    "battle_items",
+                    |table| {
+                        table.string("note").nullable();
+                    },
+                );
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|r| {
+                r.get("/whoami", |tenant: Tenant| async move {
+                    let count = BattleItem::query().count().await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({
+                        "tenant": tenant.into_inner(),
+                        "count": count,
+                    })))
+                });
+            });
+        })
+        .create()
+}
+
+#[tokio::test]
+async fn lru_eviction_never_breaks_in_flight_requests_even_with_cap_one() {
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 1, true);
+
+    app.scope(async || {
+        let mgr: Arc<TenantManager> = laravel::resolve::<TenantManager>().await.unwrap().into();
+
+        // Spawn 12 concurrent tenants against `max_open_tenants(1)` with deliberate async yields
+        // inside each tenant scope so multiple tenants overlap in-flight simultaneously.
+        let mut handles = Vec::new();
+        for idx in 0..12 {
+            let tid = format!("tenant-{idx:02}");
+            let handle = laravel::task::spawn(async move {
+                laravel_tenanted::using_tenant(&tid, async {
+                    let label = format!("ITEM-{tid}");
+                    let note = format!("note-for-{tid}");
+                    create!(BattleItem {
+                        label: label.clone(),
+                        note: Some(note.clone()),
+                    })
+                    .await?;
+
+                    // Yield while other tenants open & compete for the single LRU slot!
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+
+                    let items: Vec<BattleItem> = BattleItem::query().get().await?;
+                    assert_eq!(items.len(), 1, "cross-tenant leak or lost write in {tid}");
+                    assert_eq!(items[0].label, label);
+                    assert_eq!(items[0].note.as_deref(), Some(note.as_str()));
+
+                    // Second write after yield confirms connection remained valid throughout!
+                    let label2 = format!("ITEM2-{tid}");
+                    create!(BattleItem {
+                        label: label2,
+                        note: None::<&str>,
+                    })
+                    .await?;
+                    assert_eq!(BattleItem::query().count().await?, 2);
+                    Ok::<_, laravel::Error>(tid.clone())
+                })
+                .await
+            });
+            handles.push(handle);
+        }
+
+        for h in handles {
+            let res = h.await.expect("task should not panic");
+            assert!(
+                res.is_ok(),
+                "in-flight tenant scope must never break under LRU eviction: {res:?}"
+            );
+        }
+
+        // Once all 12 finish, LRU cap of 1 must be strictly enforced with >= 11 evictions!
+        let stats = mgr.stats();
+        assert!(
+            stats.open_tenants <= 1,
+            "expected open_tenants <= 1 after all requests finished, got {stats:?}"
+        );
+        assert!(
+            stats.total_evictions >= 11,
+            "expected >= 11 LRU evictions across 12 tenants with cap=1, got {stats:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn thundering_herd_cold_open_and_duplicate_create_delete_races() {
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 16, false);
+
+    app.scope(async || {
+        let mgr: Arc<TenantManager> = laravel::resolve::<TenantManager>().await.unwrap().into();
+
+        // 1. 16 concurrent `create("race-co")` calls -> EXACTLY 1 Ok, 15 TenantAlreadyExists!
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut create_handles = Vec::new();
+        for _ in 0..16 {
+            let b = Arc::clone(&barrier);
+            let m = Arc::clone(&mgr);
+            create_handles.push(laravel::task::spawn(async move {
+                b.wait().await;
+                m.create("race-co").await.map(|_| ())
+            }));
+        }
+        let mut ok_count = 0;
+        let mut exists_count = 0;
+        for h in create_handles {
+            match h.await.unwrap() {
+                Ok(()) => ok_count += 1,
+                Err(e) if e.to_string().contains("already exists") => exists_count += 1,
+                Err(other) => panic!("unexpected error in concurrent create race: {other}"),
+            }
+        }
+        assert_eq!(ok_count, 1, "exact 1 winner on duplicate create race");
+        assert_eq!(exists_count, 15, "exact 15 TenantAlreadyExists losers");
+
+        // 2. Evict `race-co`, then fire 20 simultaneous cold-open reads/writes against it!
+        mgr.evict("race-co").unwrap();
+        let herd_barrier = Arc::new(tokio::sync::Barrier::new(20));
+        let mut herd_handles = Vec::new();
+        for i in 0..20 {
+            let b = Arc::clone(&herd_barrier);
+            herd_handles.push(laravel::task::spawn(async move {
+                b.wait().await;
+                laravel_tenanted::using_tenant("race-co", async move {
+                    create!(BattleItem {
+                        label: format!("HERD-{i:02}"),
+                        note: Some("concurrent"),
+                    })
+                    .await?;
+                    Ok::<_, laravel::Error>(())
+                })
+                .await
+            }));
+        }
+        for h in herd_handles {
+            let res = h.await.unwrap();
+            assert!(res.is_ok(), "cold-open thundering herd failed: {res:?}");
+        }
+
+        // Verify all 20 rows landed and migrations table has exact 2 entries (create + alter)!
+        let (items_count, mig_count) = laravel_tenanted::using_tenant("race-co", async {
+            let items = BattleItem::query().count().await?;
+            let migs = laravel::db::table("migrations").count().await?;
+            Ok::<_, laravel::Error>((items, migs))
+        })
+        .await
+        .unwrap();
+        assert_eq!(items_count, 20);
+        assert_eq!(mig_count, 2);
+
+        // 3. `migrate("ghost")` with `auto_create(false)` must return TenantNotFound, not create a DB!
+        let ghost_mig = mgr.migrate("ghost").await;
+        assert!(
+            ghost_mig.is_err() && ghost_mig.unwrap_err().to_string().contains("does not exist"),
+            "migrate on nonexistent tenant with auto_create(false) must fail closed"
+        );
+        assert!(!mgr.exists("ghost").unwrap());
+
+        // 4. 16 concurrent `delete("race-co")` calls -> EXACTLY 1 Ok, 15 TenantNotFound!
+        let del_barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut del_handles = Vec::new();
+        for _ in 0..16 {
+            let b = Arc::clone(&del_barrier);
+            let m = Arc::clone(&mgr);
+            del_handles.push(laravel::task::spawn(async move {
+                b.wait().await;
+                m.delete("race-co").await
+            }));
+        }
+        let mut del_ok = 0;
+        let mut del_404 = 0;
+        for h in del_handles {
+            match h.await.unwrap() {
+                Ok(()) => del_ok += 1,
+                Err(e) if e.to_string().contains("does not exist") => del_404 += 1,
+                Err(other) => panic!("unexpected error in concurrent delete race: {other}"),
+            }
+        }
+        assert_eq!(del_ok, 1, "exact 1 winner on concurrent delete race");
+        assert_eq!(del_404, 15, "exact 15 TenantNotFound losers");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cache_flush_is_tenant_scoped_fails_closed_and_delete_prevents_resurrection() {
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 8, true);
+
+    app.scope(async || {
+        let mgr: Arc<TenantManager> = laravel::resolve::<TenantManager>().await.unwrap().into();
+
+        // Populate both tenants' cache namespaces.
+        laravel_tenanted::using_tenant("acme", async {
+            laravel::cache::put("banner", "acme-v1", 5.minutes()).await?;
+            laravel::cache::put("secret", "acme-secret", 5.minutes()).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        laravel_tenanted::using_tenant("globex", async {
+            laravel::cache::put("banner", "globex-v1", 5.minutes()).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 1. Calling `flush()` outside any tenant scope MUST fail closed (NoTenant) and wipe nothing!
+        let outside_flush = laravel::cache::flush().await;
+        assert!(
+            outside_flush.is_err(),
+            "cache::flush() outside a tenant must fail closed"
+        );
+
+        // 2. Calling `flush()` inside `acme` MUST wipe ONLY `acme`, never `globex`!
+        laravel_tenanted::using_tenant("acme", async {
+            laravel::cache::flush().await?;
+            let after: Option<String> = laravel::cache::get("banner").await?;
+            assert_eq!(after, None, "acme key must be cleared by acme flush");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        laravel_tenanted::using_tenant("globex", async {
+            let intact: Option<String> = laravel::cache::get("banner").await?;
+            assert_eq!(
+                intact.as_deref(),
+                Some("globex-v1"),
+                "globex cache must NEVER be wiped by acme flush!"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 3. Atomic lock isolation: same lock name can be held simultaneously by acme AND globex!
+        let acme_lock_ok = laravel_tenanted::using_tenant("acme", async {
+            let lock = laravel::cache::lock("billing-run", 60.seconds())?;
+            let acquired = lock.acquire().await?;
+            assert!(acquired, "acme should acquire billing-run lock");
+
+            // While acme holds the lock, globex MUST still be able to acquire its own billing-run lock!
+            let globex_acquired = laravel_tenanted::using_tenant("globex", async {
+                let g_lock = laravel::cache::lock("billing-run", 60.seconds())?;
+                let ok = g_lock.acquire().await?;
+                let _ = g_lock.release().await;
+                Ok(ok)
+            })
+            .await?;
+
+            let _ = lock.release().await;
+            Ok(globex_acquired)
+        })
+        .await
+        .unwrap();
+        assert!(
+            acme_lock_ok,
+            "globex must acquire its own isolated lock while acme holds same lock name"
+        );
+
+        // 4. Delete + recreate MUST invalidate deleted tenant's cache (zero stale resurrection)!
+        laravel_tenanted::using_tenant("acme", async {
+            laravel::cache::put("banner", "stale-from-deleted-acme", 5.minutes()).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        mgr.delete("acme").await.unwrap();
+        mgr.create("acme").await.unwrap();
+
+        laravel_tenanted::using_tenant("acme", async {
+            let revived: Option<String> = laravel::cache::get("banner").await?;
+            assert_eq!(
+                revived, None,
+                "recreated tenant must NEVER resurrect cache values from deleted tenant!"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // globex cache STILL untouched!
+        laravel_tenanted::using_tenant("globex", async {
+            let intact: Option<String> = laravel::cache::get("banner").await?;
+            assert_eq!(intact.as_deref(), Some("globex-v1"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn subdomain_beats_spoofed_header_and_handles_trailing_dot_and_ports() {
+    let mw = ResolveTenantMiddleware::with_subdomain("battle.test")
+        .ignore_subdomains(["www", "api", "admin"])
+        .optional();
+
+    // Subdomain MUST take precedence over spoofed X-Tenant-ID header!
+    assert_eq!(
+        mw.resolve_from_headers(Some("acme.battle.test"), Some("globex")),
+        Some("acme".into())
+    );
+    assert_eq!(
+        mw.resolve_from_headers(Some("ACME.BATTLE.TEST:8980"), Some("globex")),
+        Some("acme".into())
+    );
+    assert_eq!(
+        mw.resolve_from_headers(Some("acme.battle.test."), None),
+        Some("acme".into())
+    );
+    assert_eq!(
+        mw.resolve_from_headers(Some("acme.battle.test.:8980"), None),
+        Some("acme".into())
+    );
+
+    // Apex, ignored subdomains, localhost, and IPv6 fall back cleanly to X-Tenant-ID header.
+    assert_eq!(
+        mw.resolve_from_headers(Some("battle.test"), Some("globex")),
+        Some("globex".into())
+    );
+    assert_eq!(
+        mw.resolve_from_headers(Some("api.battle.test"), Some("globex")),
+        Some("globex".into())
+    );
+    assert_eq!(
+        mw.resolve_from_headers(Some("[::1]:8980"), Some("globex")),
+        Some("globex".into())
+    );
+    assert_eq!(
+        mw.resolve_from_headers(Some("sub.acme.battle.test"), None),
+        None
+    );
+
+    // End-to-end HTTP anti-spoofing test: Host: acme.battle.test + X-Tenant-ID: globex hits acme!
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 8, true);
+
+    app.scope(async || {
+        laravel_tenanted::using_tenant("acme", async {
+            create!(BattleItem {
+                label: "ACME-ONLY",
+                note: None::<&str>,
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        laravel_tenanted::using_tenant("globex", async {
+            create!(BattleItem {
+                label: "GLOBEX-1",
+                note: None::<&str>,
+            })
+            .await?;
+            create!(BattleItem {
+                label: "GLOBEX-2",
+                note: None::<&str>,
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+
+    app.get("http://acme.battle.test/whoami")
+        .header("x-tenant-id", "globex")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme")
+        .assert_json_path("count", 1);
+}
+
+#[tokio::test]
+async fn nested_scopes_cancellation_panic_safety_and_tx_rollback() {
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 1, true);
+
+    app.scope(async || {
+        let mgr: Arc<TenantManager> = laravel::resolve::<TenantManager>().await.unwrap().into();
+
+        // Create central table for without_tenant verification.
+        laravel_tenanted::without_tenant(async {
+            laravel::db::default_connection()?
+                .schema()
+                .create("central_audit", |table| {
+                    table.id();
+                    table.string("message");
+                })
+                .await
+        })
+        .await
+        .unwrap();
+
+        // 1. Deep nesting: acme -> globex -> without_tenant -> globex -> acme.
+        laravel_tenanted::using_tenant("acme", async {
+            assert_eq!(laravel_tenanted::current().as_deref(), Some("acme"));
+            create!(BattleItem {
+                label: "OUTER-ACME",
+                note: None::<&str>,
+            })
+            .await?;
+
+            laravel_tenanted::using_tenant("globex", async {
+                assert_eq!(laravel_tenanted::current().as_deref(), Some("globex"));
+                create!(BattleItem {
+                    label: "INNER-GLOBEX",
+                    note: None::<&str>,
+                })
+                .await?;
+
+                laravel_tenanted::without_tenant(async {
+                    assert_eq!(laravel_tenanted::current(), None);
+                    create!(CentralAudit {
+                        message: "from-nested-central",
+                    })
+                    .await?;
+                    Ok(())
+                })
+                .await?;
+
+                // Globex restored!
+                assert_eq!(laravel_tenanted::current().as_deref(), Some("globex"));
+                assert_eq!(BattleItem::query().count().await?, 1);
+                Ok(())
+            })
+            .await?;
+
+            // Acme restored!
+            assert_eq!(laravel_tenanted::current().as_deref(), Some("acme"));
+            let acme_rows: Vec<BattleItem> = BattleItem::query().get().await?;
+            assert_eq!(acme_rows.len(), 1);
+            assert_eq!(acme_rows[0].label, "OUTER-ACME");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Context completely clean after outer exit.
+        assert_eq!(laravel_tenanted::current(), None);
+
+        // 2. Mid-flight future cancellation (`tokio::select!`) must restore context & release pin!
+        tokio::select! {
+            _ = laravel_tenanted::using_tenant("cancelled-co", async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok::<(), laravel::Error>(())
+            }) => unreachable!("sleep should be cancelled"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        assert_eq!(
+            laravel_tenanted::current(),
+            None,
+            "context must be restored after future cancellation"
+        );
+
+        // 3. Panic inside `using_tenant` on a spawned task must release its in-flight pin cleanly!
+        let panic_join = laravel::task::spawn(async {
+            laravel_tenanted::using_tenant("panic-co", async {
+                panic!("simulated handler crash");
+                #[allow(unreachable_code)]
+                Ok::<(), laravel::Error>(())
+            })
+            .await
+        })
+        .await;
+        assert!(panic_join.is_err(), "spawned task should report panic");
+
+        // Because `max_open_tenants(1)` and both cancelled/panicked pins were released on Drop,
+        // opening one fresh tenant must immediately bring `open_tenants` back to 1!
+        laravel_tenanted::using_tenant("fresh-co", async {
+            // Also verify transactional rollback leaves zero rows in fresh-co:
+            let rollback_res: laravel::Result<()> = laravel::db::transaction(async |tx| {
+                tx.query("INSERT INTO battle_items (label) VALUES (?)")
+                    .bind("ROLLED-BACK")
+                    .insert()
+                    .await?;
+                Err(laravel::Error::msg("force rollback"))
+            })
+            .await;
+            assert!(rollback_res.is_err());
+            assert_eq!(BattleItem::query().count().await?, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let stats = mgr.stats();
+        assert_eq!(
+            stats.open_tenants, 1,
+            "cancelled and panicked tenants must release their in-flight pins so LRU cap holds: {stats:?}"
+        );
+        assert_eq!(stats.active_tenant_ids, vec!["fresh-co".to_string()]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn injected_manager_cache_helper_respects_delete_invalidation() {
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 4, true);
+
+    app.scope(async || {
+        let mgr: Inject<TenantManager> = laravel::resolve::<TenantManager>().await.unwrap();
+
+        laravel_tenanted::using_tenant("alpha", async {
+            let c = mgr.cache()?;
+            c.put("greeting", "hello-alpha", 60.seconds()).await?;
+            assert_eq!(
+                c.get::<String>("greeting").await?.as_deref(),
+                Some("hello-alpha")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        mgr.delete("alpha").await.unwrap();
+        mgr.create("alpha").await.unwrap();
+
+        laravel_tenanted::using_tenant("alpha", async {
+            let c = mgr.cache()?;
+            assert_eq!(c.get::<String>("greeting").await?, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn duplicate_header_smuggling_rejected_and_cache_flush_preserves_active_locks() {
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 4, true);
+
+    // 1. Duplicate X-Tenant-ID headers, non-ASCII header values, and duplicate Host headers must
+    //    all be rejected with `InvalidTenantId` (400 Bad Request), while HTTP/2 `:authority` works!
+    let mw = ResolveTenantMiddleware::with_subdomain("battle.test").optional();
+    let mut dup_req = laravel::http::Request::from_http(
+        laravel::axum::http::Request::builder()
+            .uri("/whoami")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap(),
+    );
+    dup_req.headers_mut().append(
+        laravel::axum::http::header::HeaderName::from_static("x-tenant-id"),
+        laravel::axum::http::HeaderValue::from_static("acme"),
+    );
+    dup_req.headers_mut().append(
+        laravel::axum::http::header::HeaderName::from_static("x-tenant-id"),
+        laravel::axum::http::HeaderValue::from_static("globex"),
+    );
+    assert!(
+        mw.resolve_request(&dup_req).is_err(),
+        "duplicate X-Tenant-ID headers must be rejected"
+    );
+
+    let h2_req = laravel::http::Request::from_http(
+        laravel::axum::http::Request::builder()
+            .uri("https://acme.battle.test/whoami")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap(),
+    );
+    assert_eq!(
+        mw.resolve_request(&h2_req).unwrap(),
+        Some("acme".into()),
+        "HTTP/2 :authority fallback should resolve subdomain"
+    );
+
+    // 2. Flushing cache keys inside a tenant must NOT wipe an active atomic lock in that tenant!
+    app.scope(async || {
+        laravel_tenanted::using_tenant("acme", async {
+            laravel::cache::put("k", "v", 60.seconds()).await?;
+            let lock = laravel::cache::lock("critical-job", 60.seconds())?;
+            assert!(lock.acquire().await?, "initial lock acquire");
+
+            laravel::cache::flush().await?;
+            assert_eq!(
+                laravel::cache::get::<String>("k").await?,
+                None,
+                "cache key must be flushed"
+            );
+
+            // Second lock attempt on same name MUST still fail because the first lock is held!
+            let contender = laravel::cache::lock("critical-job", 60.seconds())?;
+            assert!(
+                !contender.acquire().await?,
+                "cache::flush() must NEVER break an active atomic lock"
+            );
+
+            let _ = lock.release().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}

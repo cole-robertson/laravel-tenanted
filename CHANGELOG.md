@@ -2,12 +2,21 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-03
 
 ### Added
 - Automagic one-line registration via `WithTenancy` (`Application::configure().with_tenancy()` and `.with_tenancy_using(|t| ...)`): automatically wires env-driven `TenantConfig`, fail-closed `require_tenant()`, `ResolveTenantMiddleware` + `TrustHosts`, `"tenanted"` cache store as default, `TenantManager`, and all 5 `tenant:*` Artisan commands.
 - `TenantConfig::from_env()` reading `TENANT_DATABASE_URL`, `TENANT_AUTO_CREATE`, `TENANT_REQUIRE`, `TENANT_MAX_OPEN`, `TENANT_MAX_CONNECTIONS`, and `TENANT_CENTRAL_CONNECTION`.
 - Zero-boilerplate schema blueprint helpers `create_table`, `create_table_named`, and `alter_table` on `TenantConfig` and `TenancyBuilder` (no `Box::pin(async move { ... })` needed).
+- `TenantManager::cache()` and `TenantManager::cache_store()` helpers sharing epoch invalidation with `delete()`.
+- Comprehensive production battle-test suite (`tests/battle_test.rs`).
+
+### Security & Concurrency Hardening
+- **In-flight LRU pinning**: `TenantManager::run` now pins active tenants with an RAII guard so LRU eviction never removes a connection pool out from under running queries/transactions (even with `max_open_tenants(1)`), releasing and evicting excess idle pools cleanly on exit, cancellation (`tokio::select!`), or panic.
+- **Per-tenant serialization**: cold opens, lazy migrations, `create()`, and `delete()` now serialize per tenant — eliminating cold-open `add_connection` races, ghost LRU entries, duplicate `create()` TOCTOU races (`1×201`, rest `409`), and concurrent `delete()` `ENOENT` races (`1×200`, rest `404`).
+- **Tenant-scoped cache `flush()` & delete invalidation**: `TenantedCacheStore::flush()` now fails closed outside a tenant and invalidates ONLY the active tenant's keys via per-tenant epochs without wiping other tenants or breaking active atomic locks; `TenantManager::delete()` invalidates both keys and locks so recreating a tenant slug never resurrects stale cached values.
+- **HTTP subdomain anti-spoofing & header smuggling defense**: subdomain resolution now takes strict precedence over `X-Tenant-ID` header fallback, duplicate or non-ASCII `Host`/`X-Tenant-ID` headers are rejected with `400`, trailing FQDN dots and HTTP/2 `:authority` are handled cleanly, and `TENANT_HEADER=""` cleanly disables header fallback.
+- **Scoped lifecycle events & queue/SQLite hardening**: `TenantEntered`/`TenantExited` now dispatch inside the active tenant scope, `laravel_tenanted::run()` fails closed when unconfigured, `TenantQueueMiddleware::optional()` runs central jobs via `without_tenant()`, `PRAGMA busy_timeout` runs before `PRAGMA journal_mode = WAL`, `migrations` uses portable `laravel::db::query!` placeholders + unique constraint, `migrate()` respects `auto_create(false)`, and `delete()` also cleans `-journal` files.
 
 ## [0.1.0] - 2026-12-03
 

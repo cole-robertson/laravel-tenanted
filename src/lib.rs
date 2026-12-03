@@ -130,14 +130,8 @@ pub async fn run<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    match manager::resolve_manager().await {
-        Ok(mgr) => mgr.run(tenant_id, fut).await,
-        Err(_) => {
-            // Allow lightweight unit tests calling `run` / `with_tenant` without a booted manager.
-            let clean = sanitize_tenant_id(tenant_id)?;
-            manager::CURRENT_TENANT.scope(Some(clean), fut).await
-        }
-    }
+    let mgr = manager::resolve_manager().await?;
+    mgr.run(tenant_id, fut).await
 }
 
 /// Alias for [`run`] matching Rails' `with_tenant`.
