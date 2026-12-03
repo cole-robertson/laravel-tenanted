@@ -1,357 +1,1207 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Laravel Tenanted — Live Multi-Tenant SaaS Starter</title>
-  <style>
-    :root {
-      --bg: #0b0e14;
-      --surface: #131823;
-      --surface-2: #1a2130;
-      --border: #252f42;
-      --text: #e6edf7;
-      --muted: #8b9bb4;
-      --accent: #f53003;
-      --accent-soft: rgba(245, 48, 3, 0.14);
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
-      --radius: 12px;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: Inter, system-ui, -apple-system, sans-serif;
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Laravel Tenanted — Live Demo</title>
+<meta name="description" content="Live database-per-tenant laravel-rust SaaS starter: physical SQLite per tenant, fail-closed models, tenant-scoped cache and queues." />
+<script>
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem('lt-theme'); } catch (e) {}
+    if (t !== 'light' && t !== 'dark') {
+      t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: var(--sans);
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    header {
-      border-bottom: 1px solid var(--border);
-      background: linear-gradient(180deg, #121722 0%, var(--bg) 100%);
-      padding: 24px 20px;
-    }
-    .wrap { max-width: 1120px; margin: 0 auto; }
-    .top {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
-    }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .badge {
-      background: var(--accent-soft); color: #ff6b47; border: 1px solid rgba(245,48,3,0.35);
-      padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; font-family: var(--mono);
-    }
-    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
-    .sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
-    main { padding: 24px 20px 64px; }
-    .grid { display: grid; grid-template-columns: 310px 1fr; gap: 20px; align-items: start; }
-    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
-    .card {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 18px; margin-bottom: 16px;
-    }
-    .card h2 {
-      margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em;
-      color: var(--muted); display: flex; align-items: center; justify-content: space-between;
-    }
-    .tenant-list { display: flex; flex-direction: column; gap: 8px; }
-    .tenant-btn {
-      display: flex; align-items: center; justify-content: space-between;
-      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
-      padding: 10px 12px; border-radius: 8px; cursor: pointer; font-family: var(--mono); font-size: 13px;
-      transition: border-color 0.15s, background 0.15s;
-    }
-    .tenant-btn:hover { border-color: #46587a; }
-    .tenant-btn.active { border-color: var(--accent); background: var(--accent-soft); }
-    .pill {
-      font-size: 11px; padding: 2px 7px; border-radius: 999px; font-family: var(--mono);
-      background: rgba(255,255,255,0.06); color: var(--muted);
-    }
-    .pill.open { background: rgba(34,197,94,0.15); color: var(--ok); }
-    .row { display: flex; gap: 8px; margin-top: 10px; }
-    input {
-      background: #0d121b; border: 1px solid var(--border); color: var(--text);
-      border-radius: 8px; padding: 9px 11px; font-size: 13px; width: 100%; font-family: var(--sans);
-    }
-    input:focus { outline: none; border-color: var(--accent); }
-    button.btn {
-      background: var(--accent); color: white; border: none; border-radius: 8px;
-      padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
-    }
-    button.btn:hover { filter: brightness(1.08); }
-    button.secondary {
-      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
-    }
-    button.secondary:hover { border-color: #4f6387; }
-    button.danger {
-      background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.35); color: #f87171;
-    }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
-    td.mono { font-family: var(--mono); }
-    .output {
-      background: #090c11; border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px; font-family: var(--mono); font-size: 12px; color: #b7c7e2;
-      white-space: pre-wrap; max-height: 220px; overflow: auto; margin-top: 10px;
-    }
-    .events { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
-    .ev {
-      display: flex; gap: 8px; font-family: var(--mono); font-size: 12px;
-      padding: 6px 8px; border-radius: 6px; background: var(--surface-2);
-    }
-    .ev .k { color: #ff6b47; font-weight: 600; min-width: 120px; }
-    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-    @media (max-width: 680px) { .two { grid-template-columns: 1fr; } }
-    .status-ok { color: var(--ok); }
-    .status-err { color: var(--err); }
-    a { color: #ff6b47; text-decoration: none; }
-    a:hover { text-decoration: underline; }
-  </style>
+    document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --sans: "Instrument Sans", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --accent: #f53003;
+    --radius: 10px;
+    --radius-sm: 6px;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0a0a0a;
+    --panel: #111111;
+    --panel-2: #161616;
+    --inset: #0d0d0d;
+    --line: #232323;
+    --line-strong: #2f2f2f;
+    --text: #ededec;
+    --text-2: #a1a09a;
+    --text-3: #6f6e69;
+    --accent-text: #ff6a3d;
+    --accent-soft: rgba(245, 48, 3, 0.12);
+    --accent-line: rgba(245, 48, 3, 0.38);
+    --ok: #3ecf8e; --ok-soft: rgba(62, 207, 142, 0.12);
+    --warn: #f5b54a; --warn-soft: rgba(245, 181, 74, 0.12);
+    --err: #ff5c5c; --err-soft: rgba(255, 92, 92, 0.12);
+    --info: #7aa7ff; --info-soft: rgba(122, 167, 255, 0.12);
+    --shadow: 0 1px 0 rgba(255,255,255,0.03) inset;
+    --json-key: #9cc0ff; --json-str: #a8e0a0; --json-num: #f5b54a; --json-lit: #ff8c6a;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #fdfdfc;
+    --panel: #ffffff;
+    --panel-2: #f7f7f5;
+    --inset: #fafaf9;
+    --line: #e9e8e4;
+    --line-strong: #d9d8d3;
+    --text: #1b1b18;
+    --text-2: #5f5e58;
+    --text-3: #8f8e88;
+    --accent-text: #d42a00;
+    --accent-soft: rgba(245, 48, 3, 0.07);
+    --accent-line: rgba(245, 48, 3, 0.35);
+    --ok: #12855a; --ok-soft: rgba(18, 133, 90, 0.09);
+    --warn: #a86400; --warn-soft: rgba(168, 100, 0, 0.09);
+    --err: #c8261c; --err-soft: rgba(200, 38, 28, 0.08);
+    --info: #2a5bd7; --info-soft: rgba(42, 91, 215, 0.08);
+    --shadow: 0 1px 2px rgba(20, 20, 10, 0.04);
+    --json-key: #2a5bd7; --json-str: #1f7a3a; --json-num: #a85d00; --json-lit: #c8261c;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    min-height: 100vh;
+  }
+  a { color: inherit; text-decoration: none; }
+  code, .mono { font-family: var(--mono); font-size: 0.92em; }
+  button { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+
+  /* ---------- Top bar ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    background: color-mix(in srgb, var(--bg) 86%, transparent);
+    backdrop-filter: saturate(160%) blur(10px);
+    -webkit-backdrop-filter: saturate(160%) blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar-inner {
+    max-width: 1560px; margin: 0 auto; padding: 12px 24px;
+    display: flex; align-items: center; gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .logo {
+    width: 26px; height: 26px; border-radius: 7px; flex: none;
+    background: var(--accent); display: grid; place-items: center;
+  }
+  .logo svg { width: 15px; height: 15px; }
+  .brand-name { font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+  .brand-sep { color: var(--text-3); }
+  .brand-sub { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .version {
+    font-family: var(--mono); font-size: 11px; color: var(--text-2);
+    border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; white-space: nowrap;
+  }
+  .spacer { flex: 1; }
+  .links { display: flex; align-items: center; gap: 2px; }
+  .links a {
+    color: var(--text-2); font-size: 13px; padding: 6px 10px; border-radius: var(--radius-sm);
+    display: inline-flex; align-items: center; gap: 6px; transition: color .15s, background .15s;
+  }
+  .links a:hover { color: var(--text); background: var(--panel-2); }
+  .links a svg { width: 11px; height: 11px; opacity: .6; }
+  .icon-btn {
+    width: 32px; height: 32px; border-radius: var(--radius-sm); border: 1px solid var(--line);
+    background: var(--panel); display: grid; place-items: center; cursor: pointer; color: var(--text-2);
+    transition: color .15s, border-color .15s;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--line-strong); }
+  .icon-btn svg { width: 15px; height: 15px; }
+  :root[data-theme="dark"] .i-sun { display: block; }
+  :root[data-theme="dark"] .i-moon { display: none; }
+  :root[data-theme="light"] .i-sun { display: none; }
+  :root[data-theme="light"] .i-moon { display: block; }
+
+  /* ---------- Layout ---------- */
+  .shell {
+    max-width: 1560px; margin: 0 auto; padding: 24px;
+    display: grid; gap: 24px;
+    grid-template-columns: 260px minmax(0, 1fr) 400px;
+    align-items: start;
+  }
+  .sidebar, .inspector { position: sticky; top: 80px; max-height: calc(100vh - 100px); overflow: auto; }
+  .sidebar { display: flex; flex-direction: column; gap: 20px; scrollbar-width: none; }
+  .main { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+  @media (max-width: 1280px) {
+    .shell { grid-template-columns: 250px minmax(0, 1fr); }
+    .inspector { grid-column: 1 / -1; position: static; max-height: none; }
+  }
+  @media (max-width: 860px) {
+    .shell { grid-template-columns: 1fr; padding: 16px; gap: 16px; }
+    .sidebar { position: static; max-height: none; }
+    .topbar-inner { padding: 10px 16px; }
+    .brand-sub, .brand-sep, .version { display: none; }
+    .links a span { display: none; }
+    .links a { padding: 6px 8px; }
+  }
+
+  /* ---------- Section primitives ---------- */
+  .eyebrow {
+    font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--text-3); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: var(--shadow); min-width: 0;
+  }
+  .panel-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+    padding: 18px 20px 14px;
+  }
+  .panel-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .panel-desc { color: var(--text-2); font-size: 13px; margin: 3px 0 0; }
+  .panel-body { padding: 0 20px 20px; }
+  .hair { border: 0; border-top: 1px solid var(--line); margin: 0; }
+  .tag {
+    font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--text-2);
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; white-space: nowrap;
+  }
+  .tag.accent { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent-line); }
+
+  /* pills */
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 500;
+    padding: 2px 8px; border-radius: 999px; white-space: nowrap; line-height: 18px;
+    color: var(--text-2); background: var(--panel-2); border: 1px solid var(--line);
+  }
+  .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .9; }
+  .pill.plain::before { display: none; }
+  .pill.ok { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+  .pill.warn { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+  .pill.err { color: var(--err); background: var(--err-soft); border-color: transparent; }
+  .pill.info { color: var(--info); background: var(--info-soft); border-color: transparent; }
+  .pill.accent { color: var(--accent-text); background: var(--accent-soft); border-color: transparent; }
+  .status {
+    font-family: var(--mono); font-size: 11.5px; font-weight: 600; padding: 1px 7px; border-radius: 5px;
+    background: var(--panel-2); color: var(--text-2); white-space: nowrap;
+  }
+  .status.s2 { color: var(--ok); background: var(--ok-soft); }
+  .status.s4 { color: var(--warn); background: var(--warn-soft); }
+  .status.s5, .status.s0 { color: var(--err); background: var(--err-soft); }
+
+  /* controls */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 34px; padding: 0 14px; border-radius: var(--radius-sm); cursor: pointer;
+    font-size: 13px; font-weight: 500; white-space: nowrap; border: 1px solid transparent;
+    transition: background .15s, border-color .15s, color .15s, opacity .15s, transform .08s;
+    user-select: none; -webkit-user-select: none;
+  }
+  .btn:active { transform: translateY(0.5px); }
+  .btn[disabled] { opacity: .55; cursor: default; }
+  .btn-primary { background: var(--text); color: var(--bg); }
+  .btn-primary:hover { opacity: .88; }
+  .btn-accent { background: var(--accent); color: #fff; }
+  .btn-accent:hover { background: #ff3d0f; }
+  .btn-ghost { background: var(--panel); border-color: var(--line); color: var(--text); }
+  .btn-ghost:hover { border-color: var(--line-strong); background: var(--panel-2); }
+  .btn-danger { background: transparent; border-color: var(--line); color: var(--err); }
+  .btn-danger:hover { background: var(--err-soft); border-color: transparent; }
+  .btn-danger-solid { background: var(--err); color: #fff; }
+  .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+  .btn-block { width: 100%; }
+  .spin {
+    width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent;
+    animation: spin .7s linear infinite; display: inline-block;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .field label { font-size: 12px; font-weight: 500; color: var(--text-2); }
+  .input {
+    height: 34px; width: 100%; padding: 0 11px; border-radius: var(--radius-sm);
+    background: var(--inset); border: 1px solid var(--line); color: var(--text);
+    font: inherit; font-size: 13px; transition: border-color .15s, box-shadow .15s;
+  }
+  .input::placeholder { color: var(--text-3); }
+  .input:focus { outline: none; border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .input.invalid { border-color: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+  .input.mono { font-family: var(--mono); font-size: 12.5px; }
+  .prefix-wrap { position: relative; }
+  .prefix-wrap span { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--text-3); font-size: 13px; pointer-events: none; }
+  .prefix-wrap .input { padding-left: 22px; }
+  .hint { font-size: 12px; color: var(--text-3); min-height: 18px; }
+  .hint.err { color: var(--err); }
+  .hint.ok { color: var(--ok); }
+  @media (max-width: 860px) { .input { font-size: 16px; height: 38px; } .btn { height: 38px; } .btn-sm { height: 30px; } }
+
+  /* ---------- Sidebar: workspaces ---------- */
+  .ws-list { display: flex; flex-direction: column; gap: 2px; margin-top: 10px; }
+  .ws {
+    display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+    background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm);
+    padding: 7px 8px; cursor: pointer; transition: background .12s, border-color .12s;
+  }
+  .ws:hover { background: var(--panel-2); }
+  .ws.active { background: var(--panel); border-color: var(--line); box-shadow: var(--shadow); }
+  .ws-avatar {
+    width: 24px; height: 24px; border-radius: 6px; flex: none; display: grid; place-items: center;
+    font-size: 11px; font-weight: 600; text-transform: uppercase; color: var(--text-2);
+    background: var(--panel-2); border: 1px solid var(--line);
+  }
+  .ws.active .ws-avatar { background: var(--accent); color: #fff; border-color: transparent; }
+  .ws-name { font-weight: 500; font-size: 13.5px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-3); opacity: .5; }
+  .dot.open { background: var(--ok); opacity: 1; box-shadow: 0 0 0 3px var(--ok-soft); }
+  .ws-state { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); width: 30px; text-align: right; }
+  .ws-empty { color: var(--text-3); font-size: 13px; padding: 8px; }
+  .new-ws { margin-top: 12px; display: flex; gap: 6px; }
+  .new-ws .input { height: 30px; font-size: 12.5px; }
+  .new-ws .btn { height: 30px; }
+
+  .meter { height: 6px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; margin: 10px 0 8px; }
+  .meter > i { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width .4s ease; min-width: 0; }
+  .kv { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); }
+  .kv b { color: var(--text); font-weight: 600; font-family: var(--mono); font-size: 12px; }
+
+  /* central */
+  .central {
+    border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 14px;
+    background: repeating-linear-gradient(-45deg, transparent 0 8px, var(--panel-2) 8px 9px);
+  }
+  .central-inner { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+  .plan { display: flex; justify-content: space-between; align-items: baseline; padding: 9px 12px; gap: 8px; }
+  .plan + .plan { border-top: 1px solid var(--line); }
+  .plan-name { font-weight: 500; font-size: 13px; }
+  .plan-price { font-family: var(--mono); font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
+  .plan-price small { color: var(--text-3); font-size: 11px; }
+  .central-note { font-size: 11.5px; color: var(--text-3); margin-top: 10px; line-height: 1.45; }
+
+  /* ---------- Workspace header ---------- */
+  .ws-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 4px 2px 0; }
+  .ws-hero h1 { font-size: 28px; line-height: 1.15; letter-spacing: -0.025em; font-weight: 600; margin: 6px 0 8px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .ws-hero h1 .muted { color: var(--text-3); font-weight: 500; }
+  .ws-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .db-path { display: inline-flex; align-items: center; gap: 6px; }
+  .db-path svg { width: 12px; height: 12px; color: var(--text-3); }
+  .ws-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .confirm {
+    display: inline-flex; align-items: center; gap: 8px; padding: 4px 4px 4px 12px; border-radius: var(--radius-sm);
+    background: var(--err-soft); color: var(--err); font-size: 12.5px; animation: pop .14s ease-out;
+  }
+  .confirm b { font-family: var(--mono); font-weight: 600; }
+  @keyframes pop { from { opacity: 0; transform: scale(.98); } to { opacity: 1; transform: none; } }
+
+  /* ---------- Invoices ---------- */
+  .inv-form { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 16px 20px; background: var(--panel-2); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .inv-form .btn { margin-top: 24px; }
+  @media (max-width: 600px) { .inv-form { grid-template-columns: 1fr; } .inv-form .btn { margin-top: 0; } }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    text-align: left; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--text-3); padding: 10px 20px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  td { padding: 11px 20px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr { transition: background .12s; }
+  tbody tr:hover { background: var(--panel-2); }
+  tr.flash { animation: flash 1.4s ease-out; }
+  @keyframes flash { from { background: var(--accent-soft); } to { background: transparent; } }
+  .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .id { font-family: var(--mono); color: var(--text-3); font-size: 12px; }
+  .label-cell { font-family: var(--mono); font-weight: 500; font-size: 12.5px; word-break: break-all; }
+  .empty { text-align: center; padding: 36px 20px; color: var(--text-3); font-size: 13px; }
+
+  /* ---------- Grid of panels ---------- */
+  .duo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
+  @media (max-width: 1080px) { .duo { grid-template-columns: 1fr; } }
+
+  /* cache */
+  .key-line {
+    font-family: var(--mono); font-size: 12.5px; padding: 10px 12px; border-radius: var(--radius-sm);
+    background: var(--inset); border: 1px solid var(--line); word-break: break-all; color: var(--text-2);
+  }
+  .key-line mark { background: var(--accent-soft); color: var(--accent-text); border-radius: 4px; padding: 1px 4px; font-weight: 600; }
+  .cache-value {
+    margin-top: 10px; padding: 14px; border-radius: var(--radius-sm); border: 1px solid var(--line);
+    font-size: 14px; min-height: 50px; word-break: break-word; background: var(--panel);
+  }
+  .cache-value.null { color: var(--text-3); font-style: italic; font-family: var(--mono); font-size: 12.5px; }
+  .cache-row { display: flex; gap: 8px; margin-top: 12px; }
+  .cache-peek { margin-top: 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+  .cache-peek-row { display: grid; grid-template-columns: 110px 1fr; gap: 10px; padding: 7px 12px; font-size: 12px; align-items: baseline; }
+  .cache-peek-row + .cache-peek-row { border-top: 1px solid var(--line); }
+  .cache-peek-row .k { font-family: var(--mono); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cache-peek-row .v { word-break: break-word; }
+  .cache-peek-row .v.null { color: var(--text-3); font-family: var(--mono); }
+  .cache-peek-row.me { background: var(--accent-soft); }
+
+  /* security lab */
+  .lab { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--line); border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); overflow: hidden; }
+  @media (max-width: 1080px) { .lab { grid-template-columns: 1fr; } }
+  .proof { background: var(--panel); padding: 16px 20px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .proof-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .proof h3 { margin: 0; font-size: 13.5px; font-weight: 600; letter-spacing: -0.005em; }
+  .proof p { margin: 0; font-size: 12.5px; color: var(--text-2); line-height: 1.5; }
+  .proof .req { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); background: var(--inset); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 10px; line-height: 1.6; word-break: break-all; }
+  .proof .req .m { color: var(--accent-text); font-weight: 600; }
+  .proof .req .h { color: var(--text-3); }
+  .proof-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; }
+  .verdict { font-size: 12px; color: var(--text-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .verdict.pass { color: var(--ok); }
+  .verdict.fail { color: var(--err); }
+  .lab-run-all { display: flex; align-items: center; gap: 10px; }
+
+  /* ---------- Inspector ---------- */
+  .inspector { display: flex; flex-direction: column; gap: 20px; scrollbar-width: thin; }
+  .term { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; box-shadow: var(--shadow); }
+  .term-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .term-title { font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); display: flex; align-items: center; gap: 8px; }
+  .live { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 var(--ok-soft); animation: pulse 2s infinite; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--ok-soft); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+  .req-line { padding: 14px 16px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .req-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .method { font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: .03em; padding: 2px 6px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--line); }
+  .method.GET { color: var(--info); } .method.POST { color: var(--ok); } .method.DELETE { color: var(--err); }
+  .req-path { font-family: var(--mono); font-size: 12.5px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .req-sub { display: flex; gap: 14px; flex-wrap: wrap; font-family: var(--mono); font-size: 11.5px; color: var(--text-3); }
+  .req-sub b { color: var(--text-2); font-weight: 500; }
+  .req-sub .none { color: var(--warn); }
+  .json {
+    margin: 0; padding: 14px 16px; background: var(--inset); border-top: 1px solid var(--line);
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.65; color: var(--text-2);
+    white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto;
+  }
+  .json .k { color: var(--json-key); } .json .s { color: var(--json-str); } .json .n { color: var(--json-num); } .json .l { color: var(--json-lit); }
+  .history { border-top: 1px solid var(--line); max-height: 200px; overflow: auto; }
+  .hist {
+    display: grid; grid-template-columns: 50px minmax(0, 1fr) auto auto; gap: 8px; align-items: center;
+    width: 100%; text-align: left; background: none; border: 0; padding: 7px 16px; cursor: pointer;
+    font-family: var(--mono); font-size: 11.5px; color: var(--text-2);
+  }
+  .hist + .hist { border-top: 1px solid var(--line); }
+  .hist:hover, .hist.sel { background: var(--panel-2); }
+  .hist .p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hist .ms { color: var(--text-3); font-size: 11px; }
+  .hist .mm { font-weight: 700; font-size: 10.5px; }
+  .hist .mm.GET { color: var(--info); } .hist .mm.POST { color: var(--ok); } .hist .mm.DELETE { color: var(--err); }
+
+  .events { max-height: 360px; overflow: auto; }
+  .ev { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 10px; padding: 9px 16px; position: relative; }
+  .ev + .ev { border-top: 1px solid var(--line); }
+  .ev-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; background: var(--text-3); }
+  .ev-kind { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+  .ev-detail { font-family: var(--mono); font-size: 11.5px; color: var(--text-3); word-break: break-all; }
+  .ev.new { animation: flash 1.6s ease-out; }
+  .ev[data-k="TenantCreated"] .ev-dot { background: var(--ok); }   .ev[data-k="TenantCreated"] .ev-kind { color: var(--ok); }
+  .ev[data-k="TenantEntered"] .ev-dot { background: var(--info); } .ev[data-k="TenantEntered"] .ev-kind { color: var(--info); }
+  .ev[data-k="TenantMigrated"] .ev-dot { background: var(--warn); } .ev[data-k="TenantMigrated"] .ev-kind { color: var(--warn); }
+  .ev[data-k="TenantEvicted"] .ev-dot { background: var(--text-2); } .ev[data-k="TenantEvicted"] .ev-kind { color: var(--text-2); }
+  .ev[data-k="TenantDeleted"] .ev-dot { background: var(--err); }  .ev[data-k="TenantDeleted"] .ev-kind { color: var(--err); }
+  .term-empty { padding: 22px 16px; color: var(--text-3); font-size: 12.5px; text-align: center; }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(20px); opacity: 0;
+    background: var(--text); color: var(--bg); padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 500;
+    transition: opacity .2s, transform .2s; pointer-events: none; z-index: 50; max-width: calc(100vw - 32px);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
 </head>
 <body>
-  <header>
-    <div class="wrap top">
-      <div>
-        <div class="brand">
-          <h1>Laravel Tenanted</h1>
-          <span class="badge">laravel-tenanted 0.1</span>
-        </div>
-        <div class="sub">Live database-per-tenant <code>laravel-rust</code> starter — physical SQLite per tenant, fail-closed models, per-tenant validation, cache &amp; queue isolation.</div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 16 16" fill="none"><path d="M3 3.5 8 1l5 2.5v4L8 10 3 7.5v-4Z" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/><path d="M3 7.5v5L8 15l5-2.5v-5" stroke="#fff" stroke-width="1.4" stroke-linejoin="round" opacity=".7"/></svg>
       </div>
-      <div style="display:flex; gap:10px; align-items:center; font-size:13px;">
-        <a href="https://crates.io/crates/laravel-tenanted" target="_blank">crates.io</a>
-        <span style="color:var(--border)">·</span>
-        <a href="https://docs.rs/laravel-tenanted" target="_blank">docs.rs</a>
-        <span style="color:var(--border)">·</span>
-        <a href="https://github.com/cole-robertson/laravel-tenanted" target="_blank">GitHub</a>
-      </div>
+      <span class="brand-name">Laravel Tenanted</span>
+      <span class="brand-sep">/</span>
+      <span class="brand-sub">Database-per-tenant SaaS starter</span>
+      <span class="version">laravel-rust</span>
     </div>
-  </header>
+    <div class="spacer"></div>
+    <nav class="links" aria-label="Project links">
+      <a href="https://crates.io/crates/laravel-tenanted" target="_blank" rel="noopener noreferrer" title="crates.io"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 5l6-3 6 3v6l-6 3-6-3V5Zm0 0 6 3m0 0 6-3M8 8v6"/></svg><span>crates.io</span></a>
+      <a href="https://docs.rs/laravel-tenanted" target="_blank" rel="noopener noreferrer" title="docs.rs"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 2h7l3 3v9H3V2Zm2 5h6M5 10h6"/></svg><span>docs.rs</span></a>
+      <a href="https://github.com/cole-robertson/laravel-tenanted" target="_blank" rel="noopener noreferrer" title="GitHub"><svg viewBox="0 0 16 16" fill="currentColor" stroke="none"><path d="M8 .2a8 8 0 0 0-2.53 15.6c.4.07.55-.17.55-.38v-1.35c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.71 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.74.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 .2Z"/></svg><span>GitHub</span></a>
+    </nav>
+    <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle dark / light theme" title="Toggle theme">
+      <svg class="i-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1"/></svg>
+      <svg class="i-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M13.5 9.5A6 6 0 0 1 6.5 2.5a6 6 0 1 0 7 7Z"/></svg>
+    </button>
+  </div>
+</header>
 
-  <main class="wrap grid">
-    <!-- Sidebar: Tenants + Central Plans + Pool Stats -->
-    <div>
-      <div class="card">
-        <h2>Tenants <span id="poolBadge" class="pill">0/64 open</span></h2>
-        <div id="tenantList" class="tenant-list"></div>
-        <div class="row">
-          <input id="newTenant" placeholder="e.g. stark" />
-          <button class="btn" onclick="createTenant()">Create</button>
-        </div>
-        <div class="row">
-          <button class="btn danger" style="width:100%" onclick="deleteActiveTenant()">Delete Active Tenant</button>
+<div class="shell">
+
+  <!-- ================= Sidebar ================= -->
+  <aside class="sidebar" aria-label="Workspaces">
+    <section>
+      <div class="eyebrow"><span>Workspaces</span><span class="mono" id="tenantCount">0</span></div>
+      <div class="ws-list" id="tenantList" role="list"></div>
+      <form class="new-ws" id="newTenantForm" autocomplete="off" novalidate>
+        <label for="newTenant" class="sr-only">New tenant slug</label>
+        <input class="input mono" id="newTenant" placeholder="new-tenant" spellcheck="false" autocapitalize="off" />
+        <button class="btn btn-primary" type="submit" id="newTenantBtn">Create</button>
+      </form>
+      <div class="hint" id="newTenantHint" aria-live="polite">Provisions <code>tenants/{slug}/main.sqlite3</code></div>
+    </section>
+
+    <section>
+      <div class="eyebrow"><span>Connection pool</span><span class="mono" id="poolText">0 / 0</span></div>
+      <div class="meter" role="progressbar" aria-label="Open tenant connections" id="poolMeterWrap" aria-valuemin="0"><i id="poolMeter" style="width:0%"></i></div>
+      <div class="kv"><span>LRU evictions</span><b id="poolEvict">0</b></div>
+    </section>
+
+    <section>
+      <div class="eyebrow" style="margin-bottom:10px"><span>Central database</span><span class="tag">shared</span></div>
+      <div class="central">
+        <div class="central-inner" id="plansList"><div class="ws-empty">Loading…</div></div>
+        <div class="central-note"><code>#[model(connection = "central")]</code> — <code>BillingPlan</code> reads the same rows from every workspace.</div>
+      </div>
+    </section>
+  </aside>
+
+  <!-- ================= Main ================= -->
+  <main class="main" id="main">
+    <div class="ws-hero">
+      <div style="min-width:0">
+        <div class="eyebrow"><span>Active workspace</span></div>
+        <h1><span id="activeName">—</span></h1>
+        <div class="ws-meta">
+          <span class="tag db-path" title="Physical SQLite file for this tenant"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="8" cy="3.5" rx="5" ry="2"/><path d="M3 3.5v9c0 1.1 2.2 2 5 2s5-.9 5-2v-9M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/></svg><span id="dbPath">tenants/—/main.sqlite3</span></span>
+          <span class="pill" id="activeState">idle</span>
+          <span class="tag">X-Tenant-ID: <span id="hdrTenant">—</span></span>
         </div>
       </div>
+      <div class="ws-actions" id="deleteZone"></div>
+    </div>
 
-      <div class="card">
-        <h2>Central DB (BillingPlan)</h2>
-        <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
-          <code>#[model(connection = "central")]</code> — shared across all tenants.
+    <!-- Invoices -->
+    <section class="panel" aria-labelledby="invTitle">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title" id="invTitle">Invoices <span class="tag">#[model]</span><span class="tag">create!</span></h2>
+          <p class="panel-desc">Plain models, no tenant code. Queries route to the active tenant's database automatically.</p>
         </div>
+        <button class="btn btn-ghost btn-sm" type="button" id="refreshInv" title="Reload invoices">Refresh</button>
+      </div>
+      <form class="inv-form" id="invForm" autocomplete="off" novalidate>
+        <div class="field">
+          <label for="invLabel">Label <span style="color:var(--text-3);font-weight:400">— unique per tenant</span></label>
+          <input class="input mono" id="invLabel" placeholder="INV-001" spellcheck="false" autocapitalize="characters" />
+          <div class="hint" id="invLabelHint" aria-live="polite"></div>
+        </div>
+        <div class="field">
+          <label for="invAmount">Amount</label>
+          <div class="prefix-wrap"><span>$</span><input class="input mono" id="invAmount" inputmode="decimal" placeholder="49.00" value="49.00" /></div>
+          <div class="hint" id="invAmountHint" aria-live="polite">4900 cents</div>
+        </div>
+        <button class="btn btn-accent" type="submit" id="invSubmit">Add invoice</button>
+      </form>
+      <div class="table-wrap">
         <table>
-          <thead><tr><th>Plan</th><th>Price</th></tr></thead>
-          <tbody id="plansBody"></tbody>
+          <thead><tr><th style="width:64px">ID</th><th>Label</th><th class="num">Amount</th><th>Receipt</th><th style="text-align:right">Job</th></tr></thead>
+          <tbody id="invoicesBody"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
         </table>
       </div>
+    </section>
 
-      <div class="card">
-        <h2>Live Lifecycle Events</h2>
-        <div id="eventsList" class="events"></div>
-      </div>
+    <div class="duo">
+      <!-- Cache -->
+      <section class="panel" aria-labelledby="cacheTitle">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title" id="cacheTitle">Cache <span class="tag">CACHE_STORE=tenanted</span></h2>
+            <p class="panel-desc">Each key is namespaced to the tenant, and the store refuses to work without one.</p>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="key-line" id="cacheKey">tenant:<mark>—</mark>:workspace_banner</div>
+          <div class="cache-value null" id="cacheValue">null</div>
+          <form class="cache-row" id="cacheForm" autocomplete="off" novalidate>
+            <label for="cacheInput" class="sr-only">Banner value</label>
+            <input class="input" id="cacheInput" placeholder="Welcome back, team" />
+            <button class="btn btn-primary" type="submit" id="cacheSave">Save</button>
+          </form>
+          <div class="hint" id="cacheHint" aria-live="polite"></div>
+          <button class="btn btn-ghost btn-sm" type="button" id="cachePeekBtn" style="margin-top:4px">Read this key in every workspace</button>
+          <div id="cachePeek"></div>
+        </div>
+      </section>
+
+      <!-- Central explainer / quick stats -->
+      <section class="panel" aria-labelledby="isoTitle">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title" id="isoTitle">Where the data lives</h2>
+            <p class="panel-desc">Tenant data and shared data sit in different databases.</p>
+          </div>
+        </div>
+        <div class="panel-body" style="display:flex;flex-direction:column;gap:10px">
+          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+            <span>Invoice</span><span class="tag accent" id="isoTenantPath">tenants/—/main.sqlite3</span>
+          </div>
+          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+            <span>workspace_banner</span><span class="tag accent" id="isoCacheNs">tenant:—:*</span>
+          </div>
+          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+            <span>BillingPlan</span><span class="tag">central.sqlite3</span>
+          </div>
+          <div class="key-line" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+            <span>SendInvoiceReceipt</span><span class="tag">TenantQueueMiddleware</span>
+          </div>
+          <p class="panel-desc" style="margin:2px 0 0">Switch workspaces in the sidebar: the highlighted values change, the central row stays the same.</p>
+        </div>
+      </section>
     </div>
 
-    <!-- Main Workspace -->
-    <div>
-      <div class="card">
-        <h2>
-          Active Tenant Workspace
-          <span id="activeTenantBadge" class="badge">acme</span>
-        </h2>
-        <div class="row" style="margin-top:0">
-          <input id="invLabel" placeholder="Invoice label (e.g. INV-001 — unique per tenant!)" />
-          <input id="invCents" type="number" placeholder="Cents (e.g. 5000)" style="max-width:150px" value="5000" />
-          <button class="btn" onclick="createInvoice()">Add Invoice</button>
+    <!-- Security lab -->
+    <section class="panel" aria-labelledby="labTitle">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title" id="labTitle">Isolation &amp; security lab</h2>
+          <p class="panel-desc">Each check sends a real HTTP request to this server and compares the response with what it should be.</p>
         </div>
-        <table style="margin-top:12px">
-          <thead><tr><th>ID</th><th>Label</th><th>Amount</th><th>Receipt Job</th><th>Action</th></tr></thead>
-          <tbody id="invoicesBody"></tbody>
-        </table>
-      </div>
-
-      <div class="two">
-        <div class="card">
-          <h2>Tenant-Scoped Cache</h2>
-          <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
-            Uses native <code>CACHE_STORE=tenanted</code> (<code>tenant:{id}:workspace_banner</code>).
-          </div>
-          <div class="row">
-            <input id="cacheInput" placeholder="Tenant banner message..." />
-            <button class="btn" onclick="saveCache()">Save</button>
-          </div>
-          <div id="cacheStatus" class="output">Loading...</div>
-        </div>
-
-        <div class="card">
-          <h2>Isolation &amp; Fail-Closed Proofs</h2>
-          <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">
-            Prove cross-tenant isolation &amp; fail-closed guards live against the API:
-          </div>
-          <div class="row" style="margin-top:0; flex-wrap:wrap">
-            <button class="btn secondary" onclick="testFailClosed()">Test Fail-Closed (No Tenant)</button>
-            <button class="btn secondary" onclick="testIdor()">Test Cross-Tenant IDOR</button>
-            <button class="btn secondary" onclick="testInvalidSlug()">Test ../ Path Traversal</button>
-          </div>
-          <div id="proofOutput" class="output">Click a button above to run a live proof...</div>
+        <div class="lab-run-all">
+          <span class="pill plain" id="labScore">0 / 4 run</span>
+          <button class="btn btn-ghost btn-sm" type="button" id="runAll">Run all</button>
         </div>
       </div>
-    </div>
+      <div class="lab" id="lab"></div>
+    </section>
   </main>
 
-  <script>
-    let activeTenant = 'acme';
-    let overview = null;
+  <!-- ================= Inspector ================= -->
+  <aside class="inspector" aria-label="HTTP inspector and event stream">
+    <section class="term">
+      <div class="term-head">
+        <div class="term-title">HTTP inspector</div>
+        <span class="mono" style="font-size:11px;color:var(--text-3)" id="reqCount">0 requests</span>
+      </div>
+      <div id="reqDetail"><div class="term-empty">Make a request and it will appear here.</div></div>
+      <div class="history" id="history"></div>
+    </section>
 
-    async function api(path, opts = {}, tenant = activeTenant) {
-      const headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
-      if (tenant) headers['X-Tenant-ID'] = tenant;
-      if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
-      const res = await fetch(path, { ...opts, headers });
-      const text = await res.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch {}
-      return { status: res.status, ok: res.ok, json, text };
+    <section class="term">
+      <div class="term-head">
+        <div class="term-title"><span class="live" aria-hidden="true"></span>Lifecycle events</div>
+        <span class="mono" style="font-size:11px;color:var(--text-3)">laravel::event</span>
+      </div>
+      <div class="events" id="eventsList" aria-live="polite"><div class="term-empty">Waiting for events…</div></div>
+    </section>
+  </aside>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ---------- state ----------
+  var LS_TENANT = 'lt-active-tenant';
+  var state = {
+    active: null,
+    overview: null,
+    invoices: [],
+    confirmDelete: false,
+    history: [],
+    selected: 0,
+    seenEvents: null,
+    proofs: {},
+    flashId: null
+  };
+  try { state.active = localStorage.getItem(LS_TENANT); } catch (e) {}
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---------- escaping ----------
+  function esc(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function money(cents) {
+    var n = Number(cents) || 0;
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n / 100);
+  }
+
+  function dbPath(t) { return 'tenants/' + t + '/main.sqlite3'; }
+
+  // JSON pretty-print with escaped syntax highlighting.
+  function highlight(value) {
+    var json = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    if (json == null) return '';
+    var out = esc(json);
+    return out.replace(/(&quot;(?:\\u[a-fA-F0-9]{4}|\\[^u]|(?!&quot;).)*?&quot;)(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?/g,
+      function (m, str, colon, lit) {
+        if (str) return colon ? '<span class="k">' + str + '</span>' + colon : '<span class="s">' + str + '</span>';
+        if (lit) return '<span class="l">' + m + '</span>';
+        return '<span class="n">' + m + '</span>';
+      });
+  }
+
+  function statusClass(s) { return 's' + String(s || 0).charAt(0); }
+
+  var toastTimer;
+  function toast(msg) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('show'); }, 2200);
+  }
+
+  // ---------- HTTP ----------
+  // tenant: undefined -> active tenant; null -> no header; string -> explicit header.
+  async function api(method, path, opts) {
+    opts = opts || {};
+    var tenant = opts.tenant === undefined ? state.active : opts.tenant;
+    var headers = { 'Accept': 'application/json' };
+    if (tenant) headers['X-Tenant-ID'] = tenant;
+    var init = { method: method, headers: headers };
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
     }
+    var t0 = performance.now();
+    var status = 0, text = '', json = null;
+    try {
+      var res = await fetch(path, init);
+      status = res.status;
+      text = await res.text();
+      try { json = JSON.parse(text); } catch (e) {}
+    } catch (err) {
+      text = String(err && err.message || err);
+    }
+    var ms = Math.round(performance.now() - t0);
+    var entry = { method: method, path: path, tenant: tenant || null, status: status, ms: ms, json: json, text: text, body: opts.body, at: new Date() };
+    if (!opts.silent) record(entry);
+    return { status: status, ok: status >= 200 && status < 300, json: json, text: text, ms: ms };
+  }
 
-    async function refreshAll() {
-      const ov = await api('/api/overview', {}, null);
-      if (!ov.ok) return;
-      overview = ov.json;
-
-      if (overview.tenants.length && !overview.tenants.includes(activeTenant)) {
-        activeTenant = overview.tenants[0];
-      }
-
-      document.getElementById('poolBadge').textContent =
-        `${overview.pool.open_tenants}/${overview.pool.max_open_tenants} open (${overview.pool.total_evictions} evict)`;
-      document.getElementById('activeTenantBadge').textContent = activeTenant || 'none';
-
-      const tList = document.getElementById('tenantList');
-      tList.innerHTML = overview.tenants.map(t => {
-        const isOpen = overview.pool.active_tenant_ids.includes(t);
-        const cls = t === activeTenant ? 'tenant-btn active' : 'tenant-btn';
-        return `<button class="${cls}" onclick="selectTenant('${t}')">
-          <span>${t}</span>
-          <span class="pill ${isOpen ? 'open' : ''}">${isOpen ? 'open' : 'idle'}</span>
-        </button>`;
-      }).join('');
-
-      document.getElementById('plansBody').innerHTML = overview.central_plans.map(p =>
-        `<tr><td>${p.name}</td><td class="mono">$${(p.price_cents/100).toFixed(2)}/mo</td></tr>`
-      ).join('');
-
-      document.getElementById('eventsList').innerHTML = overview.events.map(e =>
-        `<div class="ev"><span class="k">${e.kind}</span><span>${e.detail}</span></div>`
-      ).join('');
-
-      if (activeTenant) {
-        await refreshTenantData();
+  function errMessage(r) {
+    if (r.json && r.json.errors && typeof r.json.errors === 'object') {
+      for (var k in r.json.errors) {
+        var v = r.json.errors[k];
+        if (Array.isArray(v) && v.length) return String(v[0]);
       }
     }
+    if (r.json && r.json.message) return String(r.json.message);
+    if (r.status === 0) return 'Network error — is the server running?';
+    return 'HTTP ' + r.status;
+  }
 
-    async function refreshTenantData() {
-      const inv = await api('/api/invoices');
-      const body = document.getElementById('invoicesBody');
-      if (inv.ok && inv.json.invoices.length) {
-        body.innerHTML = inv.json.invoices.map(i => `
-          <tr>
-            <td class="mono">#${i.id}</td>
-            <td class="mono">${i.label}</td>
-            <td class="mono">$${(i.cents/100).toFixed(2)}</td>
-            <td>${i.receipt_sent ? '<span class="status-ok">sent via Job ✓</span>' : '<span style="color:var(--muted)">pending</span>'}</td>
-            <td><button class="btn secondary" style="padding:5px 10px;font-size:12px" onclick="dispatchReceipt(${i.id})">Dispatch Job</button></td>
-          </tr>`).join('');
-      } else {
-        body.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">No invoices yet in <code>${activeTenant}</code>'s database.</td></tr>`;
-      }
+  // ---------- inspector ----------
+  function record(entry) {
+    state.history.unshift(entry);
+    if (state.history.length > 30) state.history.pop();
+    state.selected = 0;
+    renderInspector();
+  }
 
-      const c = await api('/api/cache');
-      document.getElementById('cacheStatus').textContent = c.ok
-        ? `tenant:${activeTenant}:workspace_banner = ${JSON.stringify(c.json.value)}`
-        : `HTTP ${c.status}: ${c.text}`;
+  function renderInspector() {
+    var h = state.history;
+    $('reqCount').textContent = h.length + (h.length === 1 ? ' request' : ' requests');
+    if (!h.length) return;
+    var e = h[state.selected] || h[0];
+    var payload = e.json != null ? e.json : (e.text || '(empty body)');
+    var bodyBlock = e.body !== undefined
+      ? '<pre class="json" style="max-height:120px"><span style="color:var(--text-3)">// request body</span>\n' + highlight(e.body) + '</pre>'
+      : '';
+    $('reqDetail').innerHTML =
+      '<div class="req-line">' +
+        '<div class="req-main"><span class="method ' + esc(e.method) + '">' + esc(e.method) + '</span>' +
+        '<span class="req-path" title="' + esc(e.path) + '">' + esc(e.path) + '</span>' +
+        '<span class="status ' + statusClass(e.status) + '">' + esc(e.status || 'ERR') + '</span></div>' +
+        '<div class="req-sub"><span>X-Tenant-ID: ' + (e.tenant ? '<b>' + esc(e.tenant) + '</b>' : '<span class="none">(none)</span>') + '</span>' +
+        '<span>' + esc(e.ms) + ' ms</span><span>' + esc(e.at.toLocaleTimeString()) + '</span></div>' +
+      '</div>' + bodyBlock +
+      '<pre class="json">' + highlight(payload) + '</pre>';
+    $('history').innerHTML = h.map(function (x, i) {
+      return '<button type="button" class="hist' + (i === state.selected ? ' sel' : '') + '" data-hist="' + i + '">' +
+        '<span class="mm ' + esc(x.method) + '">' + esc(x.method) + '</span>' +
+        '<span class="p">' + esc(x.path) + (x.tenant ? ' <span style="color:var(--text-3)">· ' + esc(x.tenant) + '</span>' : '') + '</span>' +
+        '<span class="ms">' + esc(x.ms) + 'ms</span>' +
+        '<span class="status ' + statusClass(x.status) + '">' + esc(x.status || 'ERR') + '</span></button>';
+    }).join('');
+  }
+
+  $('history').addEventListener('click', function (ev) {
+    var b = ev.target.closest('[data-hist]');
+    if (!b) return;
+    state.selected = Number(b.getAttribute('data-hist'));
+    renderInspector();
+  });
+
+  // ---------- overview / sidebar ----------
+  async function loadOverview(opts) {
+    var r = await api('GET', '/api/overview', { tenant: null, silent: opts && opts.silent });
+    if (!r.ok || !r.json) return false;
+    state.overview = r.json;
+    var tenants = r.json.tenants || [];
+    if (!state.active || tenants.indexOf(state.active) === -1) {
+      state.active = tenants.length ? tenants[0] : null;
+      state.confirmDelete = false;
     }
+    persistActive();
+    renderSidebar();
+    renderEvents();
+    renderHeader();
+    return true;
+  }
 
-    async function selectTenant(t) {
-      activeTenant = t;
+  function persistActive() {
+    try { if (state.active) localStorage.setItem(LS_TENANT, state.active); } catch (e) {}
+  }
+
+  function isOpen(t) {
+    var p = state.overview && state.overview.pool;
+    return !!(p && Array.isArray(p.active_tenant_ids) && p.active_tenant_ids.indexOf(t) !== -1);
+  }
+
+  function renderSidebar() {
+    var ov = state.overview;
+    var tenants = ov.tenants || [];
+    $('tenantCount').textContent = tenants.length;
+    $('tenantList').innerHTML = tenants.length ? tenants.map(function (t) {
+      var open = isOpen(t);
+      var active = t === state.active;
+      return '<button type="button" role="listitem" class="ws' + (active ? ' active' : '') + '" data-tenant="' + esc(t) + '" aria-current="' + (active ? 'true' : 'false') + '" title="' + esc(dbPath(t)) + '">' +
+        '<span class="ws-avatar">' + esc(t.charAt(0)) + '</span>' +
+        '<span class="ws-name">' + esc(t) + '</span>' +
+        '<span class="dot' + (open ? ' open' : '') + '" aria-hidden="true"></span>' +
+        '<span class="ws-state">' + (open ? 'open' : 'idle') + '</span></button>';
+    }).join('') : '<div class="ws-empty">No tenants yet. Create one below.</div>';
+
+    var p = ov.pool || {};
+    var open = Number(p.open_tenants) || 0, max = Number(p.max_open_tenants) || 0;
+    $('poolText').textContent = open + ' / ' + max;
+    $('poolMeter').style.width = (max ? Math.min(100, Math.max(open ? 2 : 0, open / max * 100)) : 0) + '%';
+    $('poolMeterWrap').setAttribute('aria-valuemax', String(max));
+    $('poolMeterWrap').setAttribute('aria-valuenow', String(open));
+    $('poolEvict').textContent = Number(p.total_evictions) || 0;
+
+    var plans = ov.central_plans || [];
+    $('plansList').innerHTML = plans.length ? plans.map(function (pl) {
+      return '<div class="plan"><span class="plan-name">' + esc(pl.name) + '</span><span class="plan-price">' + esc(money(pl.price_cents)) + '<small>/mo</small></span></div>';
+    }).join('') : '<div class="ws-empty">No plans.</div>';
+  }
+
+  function renderEvents() {
+    var events = (state.overview && state.overview.events) || [];
+    var keyOf = function (e) { return e.kind + '|' + e.detail; };
+    var fresh = 0;
+    if (state.seenEvents) {
+      // events are newest-first; count how many precede the previously newest entry.
+      var idx = events.findIndex(function (e) { return keyOf(e) === state.seenEvents; });
+      fresh = idx === -1 ? Math.min(events.length, 3) : idx;
+    }
+    state.seenEvents = events.length ? keyOf(events[0]) : state.seenEvents;
+    $('eventsList').innerHTML = events.length ? events.map(function (e, i) {
+      return '<div class="ev' + (i < fresh ? ' new' : '') + '" data-k="' + esc(e.kind) + '">' +
+        '<span class="ev-dot" aria-hidden="true"></span>' +
+        '<div style="min-width:0"><div class="ev-kind">' + esc(e.kind) + '</div><div class="ev-detail">' + esc(e.detail) + '</div></div></div>';
+    }).join('') : '<div class="term-empty">No lifecycle events yet.</div>';
+  }
+
+  function renderHeader() {
+    var t = state.active;
+    $('activeName').innerHTML = t ? esc(t) : '<span class="muted">No workspace</span>';
+    $('dbPath').textContent = t ? dbPath(t) : '—';
+    $('hdrTenant').textContent = t || '(none)';
+    var open = t && isOpen(t);
+    var st = $('activeState');
+    st.className = 'pill' + (open ? ' ok' : '');
+    st.textContent = open ? 'pool: open' : 'pool: idle';
+    $('isoTenantPath').textContent = t ? dbPath(t) : '—';
+    $('isoCacheNs').textContent = 'tenant:' + (t || '—') + ':*';
+    $('cacheKey').innerHTML = 'tenant:<mark>' + esc(t || '—') + '</mark>:workspace_banner';
+    renderDeleteZone();
+    ['invSubmit', 'cacheSave', 'cachePeekBtn', 'refreshInv'].forEach(function (id) { $(id).disabled = !t; });
+    renderLab();
+  }
+
+  function renderDeleteZone() {
+    var z = $('deleteZone');
+    if (!state.active) { z.innerHTML = ''; return; }
+    if (state.confirmDelete) {
+      z.innerHTML = '<span class="confirm" role="alertdialog" aria-label="Confirm delete">Delete <b>' + esc(state.active) + '</b> and its database?' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-act="cancel-delete">Cancel</button>' +
+        '<button type="button" class="btn btn-danger-solid btn-sm" data-act="confirm-delete">Delete</button></span>';
+      var c = z.querySelector('[data-act="cancel-delete"]');
+      if (c) c.focus();
+    } else {
+      z.innerHTML = '<button type="button" class="btn btn-danger btn-sm" data-act="ask-delete">Delete workspace</button>';
+    }
+  }
+
+  // ---------- tenant data ----------
+  async function loadInvoices() {
+    if (!state.active) { state.invoices = []; renderInvoices(); return; }
+    var tenant = state.active;
+    var r = await api('GET', '/api/invoices');
+    if (tenant !== state.active) return;
+    state.invoices = r.ok && r.json && Array.isArray(r.json.invoices) ? r.json.invoices : [];
+    renderInvoices(r.ok ? null : errMessage(r));
+  }
+
+  function renderInvoices(error) {
+    var body = $('invoicesBody');
+    if (!state.active) { body.innerHTML = '<tr><td colspan="5" class="empty">Create a workspace to get started.</td></tr>'; return; }
+    if (error) { body.innerHTML = '<tr><td colspan="5" class="empty" style="color:var(--err)">' + esc(error) + '</td></tr>'; return; }
+    if (!state.invoices.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">No invoices in <code>' + esc(dbPath(state.active)) + '</code> yet.</td></tr>';
+      return;
+    }
+    body.innerHTML = state.invoices.map(function (i) {
+      var sent = Number(i.receipt_sent) === 1;
+      return '<tr' + (state.flashId === i.id ? ' class="flash"' : '') + '>' +
+        '<td class="id">#' + esc(i.id) + '</td>' +
+        '<td class="label-cell">' + esc(i.label) + '</td>' +
+        '<td class="num">' + esc(money(i.cents)) + '</td>' +
+        '<td>' + (sent ? '<span class="pill ok">Sent via job</span>' : '<span class="pill">Pending</span>') + '</td>' +
+        '<td style="text-align:right"><button type="button" class="btn btn-ghost btn-sm" data-receipt="' + esc(i.id) + '">' +
+          (sent ? 'Resend' : 'Dispatch receipt job') + '</button></td></tr>';
+    }).join('');
+    state.flashId = null;
+  }
+
+  async function loadCache() {
+    if (!state.active) { $('cacheValue').className = 'cache-value null'; $('cacheValue').textContent = 'no tenant'; return; }
+    var tenant = state.active;
+    var r = await api('GET', '/api/cache');
+    if (tenant !== state.active) return;
+    var v = $('cacheValue');
+    if (r.ok && r.json) {
+      var val = r.json.value;
+      if (val == null) { v.className = 'cache-value null'; v.textContent = 'null — nothing cached for this tenant'; }
+      else { v.className = 'cache-value'; v.textContent = String(val); }
+    } else {
+      v.className = 'cache-value null'; v.textContent = errMessage(r);
+    }
+  }
+
+  async function selectTenant(t) {
+    if (t === state.active) return;
+    state.active = t;
+    state.confirmDelete = false;
+    persistActive();
+    $('cachePeek').innerHTML = '';
+    clearInvoiceErrors();
+    $('cacheHint').textContent = '';
+    renderSidebar();
+    renderHeader();
+    await Promise.all([loadInvoices(), loadCache()]);
+    await loadOverview({ silent: true });
+  }
+
+  async function refreshAll() {
+    await loadOverview();
+    renderHeader();
+    await Promise.all([loadInvoices(), loadCache()]);
+    await loadOverview({ silent: true });
+  }
+
+  // ---------- events: sidebar ----------
+  $('tenantList').addEventListener('click', function (ev) {
+    var b = ev.target.closest('[data-tenant]');
+    if (b) selectTenant(b.getAttribute('data-tenant'));
+  });
+
+  $('newTenantForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    var input = $('newTenant'), hint = $('newTenantHint'), btn = $('newTenantBtn');
+    var slug = input.value.trim();
+    input.classList.remove('invalid');
+    if (!slug) { input.classList.add('invalid'); hint.className = 'hint err'; hint.textContent = 'Enter a tenant slug.'; input.focus(); return; }
+    btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
+    var r = await api('POST', '/api/tenants', { tenant: null, body: { tenant: slug } });
+    btn.disabled = false; btn.textContent = 'Create';
+    if (r.ok && r.json && r.json.created) {
+      input.value = '';
+      hint.className = 'hint ok';
+      hint.textContent = 'Created ' + dbPath(r.json.created);
+      state.active = r.json.created;
+      state.confirmDelete = false;
+      persistActive();
+      $('cachePeek').innerHTML = '';
+      clearInvoiceErrors();
       await refreshAll();
+      toast('Workspace "' + r.json.created + '" provisioned');
+    } else {
+      input.classList.add('invalid');
+      hint.className = 'hint err';
+      hint.textContent = errMessage(r) + ' (HTTP ' + r.status + ')';
     }
+  });
+  $('newTenant').addEventListener('input', function () {
+    this.classList.remove('invalid');
+    var h = $('newTenantHint'); h.className = 'hint';
+    var v = this.value.trim().toLowerCase();
+    h.innerHTML = 'Provisions <code>' + esc(dbPath(v || '{slug}')) + '</code>';
+  });
 
-    async function createTenant() {
-      const el = document.getElementById('newTenant');
-      const slug = el.value.trim();
-      if (!slug) return;
-      const r = await api('/api/tenants', { method: 'POST', body: JSON.stringify({ tenant: slug }) }, null);
-      document.getElementById('proofOutput').textContent = `POST /api/tenants -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
+  $('deleteZone').addEventListener('click', async function (ev) {
+    var b = ev.target.closest('[data-act]');
+    if (!b) return;
+    var act = b.getAttribute('data-act');
+    if (act === 'ask-delete') { state.confirmDelete = true; renderDeleteZone(); }
+    else if (act === 'cancel-delete') { state.confirmDelete = false; renderDeleteZone(); }
+    else if (act === 'confirm-delete') {
+      var t = state.active;
+      b.disabled = true; b.innerHTML = '<span class="spin"></span>';
+      var r = await api('DELETE', '/api/tenants/' + encodeURIComponent(t), { tenant: null });
+      state.confirmDelete = false;
       if (r.ok) {
-        el.value = '';
-        activeTenant = r.json.created;
-        await refreshAll();
+        toast('Deleted "' + t + '"');
+        state.active = null;
+        try { localStorage.removeItem(LS_TENANT); } catch (e) {}
+      } else {
+        toast(errMessage(r));
       }
-    }
-
-    async function deleteActiveTenant() {
-      if (!activeTenant) return;
-      const r = await api(`/api/tenants/${encodeURIComponent(activeTenant)}`, { method: 'DELETE' }, null);
-      document.getElementById('proofOutput').textContent = `DELETE /api/tenants/${activeTenant} -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
       await refreshAll();
     }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && state.confirmDelete) { state.confirmDelete = false; renderDeleteZone(); }
+  });
 
-    async function createInvoice() {
-      const label = document.getElementById('invLabel').value.trim();
-      const cents = parseInt(document.getElementById('invCents').value, 10) || 0;
-      const r = await api('/api/invoices', { method: 'POST', body: JSON.stringify({ label, cents }) });
-      document.getElementById('proofOutput').textContent =
-        `POST /api/invoices (X-Tenant-ID: ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
-      if (r.ok) document.getElementById('invLabel').value = '';
-      await refreshAll();
+  // ---------- events: invoices ----------
+  function parseCents(raw) {
+    var s = String(raw).replace(/[$,\s]/g, '');
+    if (!/^\d+(\.\d{0,2})?$/.test(s)) return null;
+    var parts = s.split('.');
+    return Number(parts[0]) * 100 + Number(((parts[1] || '') + '00').slice(0, 2));
+  }
+  function clearInvoiceErrors() {
+    $('invLabel').classList.remove('invalid');
+    $('invAmount').classList.remove('invalid');
+    var lh = $('invLabelHint'); lh.className = 'hint'; lh.textContent = '';
+  }
+  $('invAmount').addEventListener('input', function () {
+    var c = parseCents(this.value), h = $('invAmountHint');
+    this.classList.remove('invalid');
+    if (c == null) { h.className = 'hint err'; h.textContent = 'Use a number like 49.00'; }
+    else { h.className = 'hint'; h.textContent = c + ' cents'; }
+  });
+  $('invLabel').addEventListener('input', clearInvoiceErrors);
+
+  $('invForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    if (!state.active) return;
+    clearInvoiceErrors();
+    var label = $('invLabel').value.trim();
+    var cents = parseCents($('invAmount').value);
+    var bad = false;
+    if (!label) { $('invLabel').classList.add('invalid'); $('invLabelHint').className = 'hint err'; $('invLabelHint').textContent = 'Label is required.'; bad = true; }
+    if (cents == null) { $('invAmount').classList.add('invalid'); $('invAmountHint').className = 'hint err'; $('invAmountHint').textContent = 'Enter an amount like 49.00'; bad = true; }
+    if (bad) return;
+    var btn = $('invSubmit');
+    btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Adding';
+    var tenant = state.active;
+    var r = await api('POST', '/api/invoices', { body: { label: label, cents: cents } });
+    btn.disabled = false; btn.textContent = 'Add invoice';
+    if (r.ok && r.json && r.json.invoice) {
+      $('invLabel').value = '';
+      $('invLabelHint').className = 'hint ok';
+      $('invLabelHint').textContent = 'Saved to ' + dbPath(tenant);
+      state.flashId = r.json.invoice.id;
+      await loadInvoices();
+      loadOverview({ silent: true });
+    } else {
+      var field = r.json && r.json.errors && r.json.errors.cents && !(r.json.errors.label) ? 'invAmount' : 'invLabel';
+      $(field).classList.add('invalid');
+      var hint = $(field === 'invLabel' ? 'invLabelHint' : 'invAmountHint');
+      hint.className = 'hint err';
+      var msg = errMessage(r);
+      hint.textContent = r.status === 422
+        ? msg + ' — in ' + tenant + '. Other workspaces can reuse it.'
+        : msg + ' (HTTP ' + r.status + ')';
     }
+  });
 
-    async function dispatchReceipt(id) {
-      const r = await api(`/api/invoices/${id}/receipt`, { method: 'POST' });
-      document.getElementById('proofOutput').textContent =
-        `POST /api/invoices/${id}/receipt (X-Tenant-ID: ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
-      await refreshAll();
+  $('invoicesBody').addEventListener('click', async function (ev) {
+    var b = ev.target.closest('[data-receipt]');
+    if (!b) return;
+    var id = b.getAttribute('data-receipt');
+    b.disabled = true; b.innerHTML = '<span class="spin"></span> Dispatching';
+    var r = await api('POST', '/api/invoices/' + encodeURIComponent(id) + '/receipt');
+    if (r.ok) { state.flashId = Number(id); toast('SendInvoiceReceipt ran in ' + (r.json && r.json.tenant || state.active)); }
+    else toast(errMessage(r));
+    await loadInvoices();
+    loadOverview({ silent: true });
+  });
+
+  $('refreshInv').addEventListener('click', function () { loadInvoices(); });
+
+  // ---------- events: cache ----------
+  $('cacheForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    if (!state.active) return;
+    var input = $('cacheInput'), hint = $('cacheHint');
+    input.classList.remove('invalid');
+    var value = input.value;
+    if (!value.trim()) { input.classList.add('invalid'); hint.className = 'hint err'; hint.textContent = 'Enter a value to cache.'; return; }
+    var r = await api('POST', '/api/cache', { body: { value: value } });
+    if (r.ok) {
+      input.value = '';
+      hint.className = 'hint ok';
+      hint.textContent = 'Stored for 10 minutes under tenant:' + state.active + ':workspace_banner';
+      await loadCache();
+      if ($('cachePeek').innerHTML) peekCache();
+    } else {
+      input.classList.add('invalid'); hint.className = 'hint err'; hint.textContent = errMessage(r);
     }
+  });
 
-    async function saveCache() {
-      const value = document.getElementById('cacheInput').value;
-      const r = await api('/api/cache', { method: 'POST', body: JSON.stringify({ value }) });
-      document.getElementById('proofOutput').textContent =
-        `POST /api/cache (X-Tenant-ID: ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
-      await refreshAll();
+  async function peekCache() {
+    var tenants = (state.overview && state.overview.tenants) || [];
+    var rows = await Promise.all(tenants.map(async function (t) {
+      var r = await api('GET', '/api/cache', { tenant: t });
+      return { t: t, ok: r.ok, value: r.ok && r.json ? r.json.value : null, err: r.ok ? null : errMessage(r) };
+    }));
+    $('cachePeek').innerHTML = '<div class="cache-peek">' + rows.map(function (x) {
+      var v = x.err ? esc(x.err) : (x.value == null ? 'null' : esc(x.value));
+      return '<div class="cache-peek-row' + (x.t === state.active ? ' me' : '') + '"><span class="k" title="tenant:' + esc(x.t) + ':workspace_banner">' + esc(x.t) + '</span>' +
+        '<span class="v' + (x.value == null ? ' null' : '') + '">' + v + '</span></div>';
+    }).join('') + '</div>';
+    loadOverview({ silent: true });
+  }
+  $('cachePeekBtn').addEventListener('click', peekCache);
+
+  // ---------- security lab ----------
+  var PROOFS = [
+    {
+      id: 'failclosed',
+      title: 'Fail-closed guard',
+      desc: 'Runs <code>Invoice::query()</code> with no tenant header. The query is refused with <code>TenantedError::NoTenant</code>.',
+      req: function () { return { method: 'GET', path: '/api/fail-closed-check', tenant: null }; },
+      check: function (r) {
+        var ok = r.status === 200 && r.json && r.json.blocked === true;
+        return { pass: ok, note: ok ? 'Blocked: NoTenant' : 'Expected blocked: true' };
+      }
+    },
+    {
+      id: 'idor',
+      title: 'Cross-tenant IDOR',
+      desc: 'Asks the active workspace for an invoice ID that exists only in another tenant. Route model binding returns <code>404</code>.',
+      prepare: async function () {
+        var tenants = ((state.overview && state.overview.tenants) || []).filter(function (t) { return t !== state.active; });
+        var mine = {};
+        state.invoices.forEach(function (i) { mine[i.id] = true; });
+        for (var k = 0; k < tenants.length; k++) {
+          var r = await api('GET', '/api/invoices', { tenant: tenants[k] });
+          var list = r.ok && r.json && r.json.invoices || [];
+          for (var j = 0; j < list.length; j++) {
+            if (!mine[list[j].id]) return { id: list[j].id, from: tenants[k] };
+          }
+        }
+        return { id: 999, from: null };
+      },
+      req: function (ctx) { return { method: 'GET', path: '/api/invoices/' + ctx.id, tenant: state.active }; },
+      reqPreview: function () { return { method: 'GET', path: '/api/invoices/{other tenant\'s id}', tenant: state.active || '—' }; },
+      check: function (r, ctx) {
+        var ok = r.status === 404;
+        var src = ctx && ctx.from ? ' (#' + ctx.id + ' exists in ' + ctx.from + ')' : '';
+        return { pass: ok, note: ok ? '404 Not Found' + src : 'Expected 404, got ' + r.status };
+      }
+    },
+    {
+      id: 'traversal',
+      title: 'Path traversal guard',
+      desc: 'Sends a tenant ID shaped like a path. The slug is rejected with <code>InvalidTenantId</code> before any file is opened.',
+      req: function () { return { method: 'GET', path: '/api/invoices', tenant: '../etc/passwd' }; },
+      check: function (r) { var ok = r.status === 400; return { pass: ok, note: ok ? '400 InvalidTenantId' : 'Expected 400, got ' + r.status }; }
+    },
+    {
+      id: 'ghost',
+      title: 'Unknown tenant guard',
+      desc: 'With <code>auto_create(false)</code>, an unknown tenant gets <code>404 TenantNotFound</code> and no database is created.',
+      req: function () { return { method: 'GET', path: '/api/invoices', tenant: 'ghost-tenant' }; },
+      check: function (r) { var ok = r.status === 404; return { pass: ok, note: ok ? '404 TenantNotFound' : 'Expected 404, got ' + r.status }; }
     }
+  ];
 
-    async function testFailClosed() {
-      const r = await api('/api/fail-closed-check', {}, null);
-      document.getElementById('proofOutput').textContent =
-        `GET /api/fail-closed-check (NO tenant header!) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
-    }
+  function renderLab() {
+    $('lab').innerHTML = PROOFS.map(function (p) {
+      var q = p.reqPreview ? p.reqPreview() : p.req({});
+      var res = state.proofs[p.id];
+      var pill = !res ? '<span class="pill plain">Not run</span>'
+        : res.running ? '<span class="pill plain"><span class="spin"></span>&nbsp;Running</span>'
+        : res.pass ? '<span class="pill ok">Pass</span>' : '<span class="pill err">Fail</span>';
+      var verdict = res && !res.running
+        ? '<span class="verdict ' + (res.pass ? 'pass' : 'fail') + '"><span class="status ' + statusClass(res.status) + '">' + esc(res.status || 'ERR') + '</span> ' + esc(res.note) + ' · ' + esc(res.ms) + 'ms</span>'
+        : '<span class="verdict">Expected: ' + esc(p.id === 'failclosed' ? '200, blocked: true' : (p.id === 'traversal' ? '400' : '404')) + '</span>';
+      return '<div class="proof"><div class="proof-top"><h3>' + esc(p.title) + '</h3>' + pill + '</div>' +
+        '<p>' + p.desc + '</p>' + /* desc is static trusted markup */
+        '<div class="req"><span class="m">' + esc(q.method) + '</span> ' + esc(q.path) + '<br><span class="h">X-Tenant-ID:</span> ' + (q.tenant ? esc(q.tenant) : '<span class="h">(omitted)</span>') + '</div>' +
+        '<div class="proof-foot">' + verdict + '<button type="button" class="btn btn-ghost btn-sm" data-proof="' + esc(p.id) + '"' + (res && res.running ? ' disabled' : '') + '>Run</button></div></div>';
+    }).join('');
+    var done = PROOFS.filter(function (p) { return state.proofs[p.id] && !state.proofs[p.id].running; });
+    var passed = done.filter(function (p) { return state.proofs[p.id].pass; }).length;
+    var score = $('labScore');
+    if (!done.length) { score.className = 'pill plain'; score.textContent = '0 / 4 run'; }
+    else { score.className = 'pill ' + (passed === done.length ? 'ok' : 'err'); score.textContent = passed + ' / ' + done.length + ' passed'; }
+  }
 
-    async function testIdor() {
-      const r = await api('/api/invoices/999', {}, activeTenant);
-      document.getElementById('proofOutput').textContent =
-        `GET /api/invoices/999 (Route Model Binding in ${activeTenant}) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
-    }
+  async function runProof(id) {
+    var p = PROOFS.find(function (x) { return x.id === id; });
+    if (!p) return;
+    state.proofs[id] = { running: true };
+    renderLab();
+    var ctx = p.prepare ? await p.prepare() : {};
+    var q = p.req(ctx);
+    var r = await api(q.method, q.path, { tenant: q.tenant });
+    var v = p.check(r, ctx);
+    state.proofs[id] = { pass: v.pass, note: v.note, status: r.status, ms: r.ms };
+    renderLab();
+  }
 
-    async function testInvalidSlug() {
-      const r = await api('/api/invoices', {}, '../etc/passwd');
-      document.getElementById('proofOutput').textContent =
-        `GET /api/invoices (X-Tenant-ID: ../etc/passwd) -> HTTP ${r.status}\n${JSON.stringify(r.json || r.text, null, 2)}`;
-    }
+  $('lab').addEventListener('click', function (ev) {
+    var b = ev.target.closest('[data-proof]');
+    if (b) runProof(b.getAttribute('data-proof')).then(function () { loadOverview({ silent: true }); });
+  });
+  $('runAll').addEventListener('click', async function () {
+    this.disabled = true;
+    for (var i = 0; i < PROOFS.length; i++) await runProof(PROOFS[i].id);
+    this.disabled = false;
+    loadOverview({ silent: true });
+  });
 
-    refreshAll();
-  </script>
+  // ---------- theme ----------
+  $('themeToggle').addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', cur);
+    try { localStorage.setItem('lt-theme', cur); } catch (e) {}
+  });
+
+  // ---------- live polling for lifecycle events + pool ----------
+  setInterval(function () {
+    if (document.visibilityState === 'visible') loadOverview({ silent: true });
+  }, 4000);
+
+  // ---------- boot ----------
+  renderLab();
+  refreshAll();
+})();
+</script>
 </body>
 </html>
