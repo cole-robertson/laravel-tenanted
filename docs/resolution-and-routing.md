@@ -9,25 +9,28 @@
 ### 1. Subdomain Resolution (`acme.myapp.com`)
 
 ```rust
-TenantedServiceProvider::new(config)
-    .resolve_from_subdomain("myapp.com")
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.subdomain("myapp.com");
+    })
 ```
 
 What this configures automatically:
-- Extracts `<tenant>` from `<tenant>.myapp.com` (case-insensitive, port-stripped, ignores `www` by default, falls back to `X-Tenant-ID` header for local testing).
+- Extracts `<tenant>` from `<tenant>.myapp.com` (case-insensitive, port-stripped, trailing FQDN dot stripped, HTTP/2 `:authority` aware, ignores `www`/`api`/`admin` by default).
+- **Subdomain takes strict precedence** over `X-Tenant-ID` header fallback (preventing header spoofing on tenant subdomains), and rejects duplicate/non-ASCII headers with `400 Bad Request`.
 - Automatically updates `laravel-rust`'s `TrustHosts` middleware to allow `myapp.com`, `*.myapp.com`, `localhost`, `127.0.0.1`, and the host from `APP_URL`. Disable with `.without_auto_trust_hosts()` if you manage `TrustHosts` manually.
 
-To ignore additional utility subdomains (`www`, `api`, `admin`) or disable header fallback:
+To disable header fallback completely in production (`subdomain_only`) or customize ignored subdomains:
 
 ```rust
-use laravel_tenanted::{ResolveTenantMiddleware, TenantedServiceProvider};
-
-TenantedServiceProvider::new(config).with_middleware(
-    ResolveTenantMiddleware::with_subdomain("myapp.com")
-        .ignore_subdomains(["www", "api", "admin"])
-        .subdomain_only()
-        .optional(),
-)
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.subdomain("myapp.com")
+            .ignore_subdomains(["www", "api", "admin", "status"])
+            .subdomain_only();
+    })
 ```
 
 ### 2. Header Resolution (`X-Tenant-ID` / `X-Workspace-ID`)
@@ -35,8 +38,10 @@ TenantedServiceProvider::new(config).with_middleware(
 Ideal for APIs, mobile clients, or internal microservices:
 
 ```rust
-TenantedServiceProvider::new(config)
-    .resolve_from_header("x-tenant-id")
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.header("x-tenant-id");
+    })
 ```
 
 ### 3. Custom Resolver Closure (`resolve_tenant`)
@@ -44,14 +49,17 @@ TenantedServiceProvider::new(config)
 The direct Rust equivalent of `activerecord-tenanted`'s `tenant_resolver = ->(request) { ... }`. Return `Some(tenant_id)` for tenant requests, or `None` for public/marketing/health routes:
 
 ```rust
-TenantedServiceProvider::new(config).resolve_tenant(|req| {
-    // Example: path-prefix tenancy (`/<tenant>/invoices`)
-    let first_segment = req.path().trim_start_matches('/').split('/').next()?;
-    if matches!(first_segment, "" | "health" | "signup" | "login") {
-        return None;
-    }
-    Some(first_segment.to_owned())
-})
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.resolve_tenant(|req| {
+            // Example: path-prefix tenancy (`/<tenant>/invoices`)
+            let first_segment = req.path().trim_start_matches('/').split('/').next()?;
+            if matches!(first_segment, "" | "health" | "signup" | "login") {
+                return None;
+            }
+            Some(first_segment.to_owned())
+        });
+    })
 ```
 
 `.resolve_tenant(...)` automatically marks the middleware `.optional()` so returning `None` lets public routes run cleanly while tenant routes stay protected by `Tenant` extractors and `.require_tenant()`.

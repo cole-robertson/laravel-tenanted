@@ -12,7 +12,7 @@ Inspired by Rails' `activerecord-tenanted` and built natively on `laravel-rust`'
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
 - **Fail-closed by default** — enable `.require_tenant()` so any accidental query outside a tenant scope errors immediately instead of leaking or mutating the wrong database.
 - **Storage-agnostic** — works with **local SQLite** (default), **PostgreSQL**, **MySQL**, or **S3/R2-backed SQLite (LiteVault)** by changing a single URL template.
-- **Full-stack tenant isolation** — HTTP subdomain/header/custom resolution (with automatic `TrustHosts`), `Tenant` & `Option<Tenant>` controller extractors, automatic `laravel::context` propagation to queued jobs & structured logs, tenant-prefixed `"tenanted"` cache driver, transactional schema migrations, bounded LRU pool eviction, lifecycle events, and 5 native Artisan commands.
+- **Full-stack tenant isolation** — HTTP subdomain/header/custom resolution (with automatic `TrustHosts` & anti-spoofing), `Tenant` & `Option<Tenant>` controller extractors, automatic `laravel::context` propagation to queued jobs & structured logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()` / `storage_disk("s3")` with traversal protection), transactional schema migrations, in-flight-pinned LRU pool eviction, lifecycle events, and 5 native Artisan commands.
 
 ---
 

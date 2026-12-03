@@ -130,6 +130,12 @@ pub struct TenantConfig {
     pub migrations: Vec<TenantMigration>,
     /// Automatically create missing parent directories for local `sqlite://` file paths (default `true`).
     pub create_local_dirs: bool,
+    /// Prefix used by [`crate::TenantedStorage`] on `laravel::storage::Disk`s (default `"tenants"`
+    /// → `tenants/{tenant_id}/...`).
+    pub storage_prefix: String,
+    /// Optional `laravel::storage` disk names whose tenant root (`{storage_prefix}/{tenant_id}`)
+    /// should be automatically deleted when `TenantManager::delete(...)` runs.
+    pub cleanup_storage_disks: Vec<String>,
     /// Optional custom tenant lister for `tenant:list` / `tenant:migrate --all` (falls back to
     /// scanning local SQLite directories + currently open tenants).
     pub(crate) lister: Option<TenantListerFn>,
@@ -153,6 +159,8 @@ impl TenantConfig {
             init_sql: Vec::new(),
             migrations: Vec::new(),
             create_local_dirs: true,
+            storage_prefix: "tenants".into(),
+            cleanup_storage_disks: Vec::new(),
             lister: None,
             exists_fn: None,
             delete_fn: None,
@@ -347,6 +355,19 @@ impl TenantConfig {
             let idx = self.migrations.len();
             self.migrations.push(item.into_tenant_migration(idx));
         }
+        self
+    }
+
+    /// Set the prefix used by [`crate::TenantedStorage`] (default `"tenants"` → `tenants/{id}/...`).
+    pub fn storage_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.storage_prefix = prefix.into();
+        self
+    }
+
+    /// Automatically delete the tenant's storage folder (`{storage_prefix}/{id}`) on `disk_name`
+    /// whenever `TenantManager::delete(...)` removes a tenant.
+    pub fn cleanup_storage_disk(mut self, disk_name: impl Into<String>) -> Self {
+        self.cleanup_storage_disks.push(disk_name.into());
         self
     }
 

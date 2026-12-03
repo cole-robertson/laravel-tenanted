@@ -1,6 +1,6 @@
-# Queues, Cache, Events & Testing
+# Queues, Cache, Storage, Events & Testing
 
-Database isolation is only half of safe multi-tenancy — background jobs, caches, structured logs, and tests must stay isolated too. `laravel-tenanted` wires directly into `laravel-rust`'s native subsystems for all four.
+Database isolation is only half of safe multi-tenancy — background jobs, caches, file storage, structured logs, and tests must stay isolated too. `laravel-tenanted` wires directly into `laravel-rust`'s native subsystems for all five.
 
 ---
 
@@ -59,40 +59,30 @@ When the tenant scope exits (normally, via `?`, or via future cancellation), an 
 
 Sharing one cache namespace across tenants is one of the most common sources of production data leaks. `laravel-tenanted` gives you two fail-closed ways to isolate cache keys and atomic locks:
 
-### Option A: Native `"tenanted"` Cache Driver (Automatic Everywhere)
+### Option A: Native `"tenanted"` Cache Driver (Auto-Wired by `.with_tenancy()`)
 
-`TenantedServiceProvider` automatically registers the `"tenanted"` cache driver (`app.cache().extend("tenanted", ...)`). Enable it as your default cache store in `.with_config(...)`:
+When you use `.with_tenancy()` or `.with_tenancy_using(...)`, `laravel-tenanted` **automatically** registers the `"tenanted"` cache driver and sets it as your default cache store!
+
+Now **vanilla `laravel::cache::get` / `put` / `forget` / `flush` / `lock`** automatically:
+- Prefix every cache key with `tenant:{id}:` and every atomic lock with `tenant:{id}:lock:`
+- Isolate `laravel::cache::flush()` strictly to the active tenant (without wiping other tenants or breaking active atomic locks!)
+- Invalidate all cached keys & locks for a tenant automatically on `TenantManager::delete(...)` so recreated tenant slugs never resurrect stale data
+- Fail closed with `TenantedError::NoTenant` if called outside a tenant scope
+
+To allow non-tenant cache calls under a `central:` prefix (or keep your existing default cache store):
 
 ```rust
-use laravel::config::cache::StoreConfig;
+use laravel_tenanted::WithTenancy;
 
 laravel::Application::configure()
-    .with_config(|cfg, _| {
-        cfg.cache.default = "tenanted".into();
-        cfg.cache
-            .stores
-            .insert("tenanted".into(), StoreConfig::custom("tenanted").into());
+    .with_tenancy_using(|t| {
+        t.allow_untenanted_cache(); // or `t.keep_default_cache()`
     })
-```
-
-Now **vanilla `laravel::cache::get` / `put` / `forget` / `lock`** automatically prefix every key and atomic lock with `tenant:{id}:` — and fail closed with `TenantedError::NoTenant` if called outside a tenant scope!
-
-To allow non-tenant cache calls under a `central:` prefix instead of failing closed:
-
-```rust
-use laravel_tenanted::TenantedCacheSettings;
-
-cfg.cache.stores.insert(
-    "tenanted".into(),
-    StoreConfig::custom("tenanted")
-        .settings(TenantedCacheSettings::default().allow_untenanted())
-        .into(),
-);
 ```
 
 ### Option B: Wrapping Any Existing Store (Redis, Database, Memory)
 
-If your app already uses Redis or a central cache store, wrap it on demand with `laravel_tenanted::cache()` or `laravel_tenanted::cache_store("redis")`:
+If your app already uses Redis or a database cache store, wrap it on demand with `laravel_tenanted::cache()`, `laravel_tenanted::cache_store("redis")`, or `tenants.cache_store("redis")` (on `Inject<TenantManager>`, which also shares automatic `delete()` invalidation):
 
 ```rust
 use laravel::time::ToSpan;
@@ -101,9 +91,44 @@ use laravel::time::ToSpan;
 laravel_tenanted::cache()?.put("dashboard", payload, 5.minutes()).await?;
 let cached: Option<Dashboard> = laravel_tenanted::cache()?.get("dashboard").await?;
 
-// Or target a named Redis store explicitly:
-laravel_tenanted::cache_store("redis")?.forget("dashboard").await?;
+// Or target a named Redis store explicitly (with `delete()` epoch invalidation):
+tenants.cache_store("redis")?.put("dashboard", payload, 5.minutes()).await?;
 ```
+
+---
+
+## Tenant-Scoped File Storage (`TenantedStorage`)
+
+Prevent cross-tenant file leaks on local disks, S3, Cloudflare R2, or Laravel Cloud disks with `laravel_tenanted::storage()` and `laravel_tenanted::storage_disk("s3")`:
+
+```rust
+// Wraps the default `laravel::storage::Disk` scoped to `tenants/{current}/`:
+let disk = laravel_tenanted::storage()?;
+disk.put("invoices/inv-001.pdf", pdf_bytes).await?;
+
+// Or target any named disk (`"s3"`, `"public"`, `"local"`, `"laravel_cloud"`):
+let s3 = laravel_tenanted::storage_disk("s3")?;
+let bytes = s3.get("avatars/avatar.png").await?;
+
+// Listings automatically strip `tenants/{current}/` so paths stay clean & tenant-relative:
+let files = s3.all_files("").await?; // e.g. ["avatars/avatar.png"]
+
+// Path traversal (`..`, `\`, null bytes) is strictly rejected!
+assert!(s3.get("../globex/avatars/avatar.png").await.is_err());
+```
+
+Opt into automatic file cleanup when a tenant is deleted (GDPR offboarding):
+
+```rust
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.storage_prefix("tenants")       // default: `tenants/{id}/...`
+            .cleanup_storage_disk("s3")   // deletes `tenants/{id}` on `delete()`
+            .cleanup_storage_disk("local");
+    })
+```
+
+Calling `laravel_tenanted::storage()` outside a tenant scope fails closed with `TenantedError::NoTenant`.
 
 ---
 
@@ -145,7 +170,7 @@ Use the built-in RAII `laravel_tenanted::testing::TempTenants` helper to spin up
 ```rust
 use laravel::config::Env;
 use laravel::testing::MakesHttpRequests;
-use laravel_tenanted::{TenantedServiceProvider, testing::TempTenants};
+use laravel_tenanted::{WithTenancy, testing::TempTenants};
 
 #[tokio::test]
 async fn tenants_cannot_see_each_others_invoices() {
@@ -153,25 +178,14 @@ async fn tenants_cannot_see_each_others_invoices() {
 
     let app = laravel::Application::configure()
         .replace_env(Env::default())
-        .with_providers(|p| {
-            p.add(
-                TenantedServiceProvider::new(
-                    temp.config()
-                        .require_tenant()
-                        .schema_migration("create_invoices", |tx| {
-                            Box::pin(async move {
-                                tx.schema()
-                                    .create("invoices", |t| {
-                                        t.id();
-                                        t.string("label");
-                                        t.big_integer("cents");
-                                    })
-                                    .await
-                            })
-                        }),
-                )
-                .resolve_from_header("x-tenant-id"),
-            );
+        .with_tenancy_using(|t| {
+            t.database(temp.config().url_template)
+                .header("x-tenant-id")
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label");
+                    table.big_integer("cents");
+                });
         })
         .with_routing(|routing, _| {
             // ... your app routes ...

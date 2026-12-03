@@ -674,3 +674,84 @@ async fn duplicate_header_smuggling_rejected_and_cache_flush_preserves_active_lo
     })
     .await;
 }
+
+#[tokio::test]
+async fn tenanted_storage_isolates_files_blocks_traversal_and_cleans_up_on_delete() {
+    let tmp = TempTenants::new();
+    let storage_root = tmp.root().join("disk_uploads");
+    let tpl = tmp.config().url_template;
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |cfg, _| {
+            cfg.filesystems.default = "uploads".into();
+            cfg.filesystems.add_disk(
+                "uploads",
+                laravel::config::filesystems::LocalDisk::new(storage_root.clone()),
+            );
+        })
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .cleanup_storage_disk("uploads")
+                .create_table("battle_items", |table| {
+                    table.id();
+                    table.string("label").unique();
+                });
+        })
+        .create();
+
+    app.scope(async || {
+        let mgr: Inject<TenantManager> = laravel::resolve::<TenantManager>().await.unwrap();
+
+        // 1. Calling `storage()` outside any tenant scope MUST fail closed with NoTenant!
+        assert!(
+            laravel_tenanted::storage().is_err(),
+            "storage() outside a tenant must fail closed"
+        );
+
+        // 2. Both tenants write the EXACT same relative path `avatars/logo.txt` without colliding!
+        laravel_tenanted::using_tenant("acme", async {
+            let disk = laravel_tenanted::storage()?;
+            disk.put("avatars/logo.txt", "ACME-SECRET-FILE").await?;
+            disk.put("exports/q1.json", r#"{"ok":true}"#).await?;
+
+            // Path traversal attempts MUST be strictly rejected!
+            assert!(disk.get("../globex/avatars/logo.txt").await.is_err());
+            assert!(disk.put("../../evil.txt", "nope").await.is_err());
+            assert!(disk.get("avatars\\..\\globex\\logo.txt").await.is_err());
+
+            // `all_files("")` returns clean tenant-relative paths (prefix stripped)!
+            let mut files = disk.all_files("").await?;
+            files.sort();
+            assert_eq!(files, vec!["avatars/logo.txt", "exports/q1.json"]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        laravel_tenanted::using_tenant("globex", async {
+            let disk = laravel_tenanted::storage()?;
+            disk.put("avatars/logo.txt", "GLOBEX-ONLY-FILE").await?;
+
+            // Reads ONLY globex's file, never acme's!
+            assert_eq!(disk.get("avatars/logo.txt").await?, "GLOBEX-ONLY-FILE");
+            assert!(disk.missing("exports/q1.json").await?);
+            assert!(disk.get("../acme/avatars/logo.txt").await.is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 3. Verify physical paths on underlying disk are strictly prefixed under `tenants/{id}/`!
+        let raw_disk = laravel::storage::disk("uploads").unwrap();
+        assert!(raw_disk.exists("tenants/acme/avatars/logo.txt").await.unwrap());
+        assert!(raw_disk.exists("tenants/globex/avatars/logo.txt").await.unwrap());
+
+        // 4. `mgr.delete("acme")` automatically deletes `tenants/acme/` on `cleanup_storage_disk`
+        //    while leaving `tenants/globex/` completely untouched!
+        mgr.delete("acme").await.unwrap();
+        assert!(!raw_disk.exists("tenants/acme/avatars/logo.txt").await.unwrap());
+        assert!(raw_disk.exists("tenants/globex/avatars/logo.txt").await.unwrap());
+    })
+    .await;
+}

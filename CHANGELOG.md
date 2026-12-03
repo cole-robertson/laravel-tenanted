@@ -2,6 +2,15 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.1.2] - 2026-12-03
+
+### Added
+- **Tenant-scoped file storage (`TenantedStorage`)**: `laravel_tenanted::storage()`, `laravel_tenanted::storage_disk("s3")`, and `TenantManager::storage()` / `storage_disk(...)` wrap any `laravel::storage::Disk` (`local`, `public`, `s3`, `laravel_cloud`, `read_through`), automatically prefixing every path with `tenants/{id}/` (configurable via `.storage_prefix(...)`), strictly blocking path traversal (`..`, `\`, null bytes), stripping the tenant prefix on `files()`/`all_files()`/`directories()`, and failing closed with `TenantedError::NoTenant` outside a tenant scope.
+- **Automatic storage cleanup on tenant deletion**: opt in via `.cleanup_storage_disk("s3")` / `.cleanup_storage_disk("local")` on `TenantConfig` or `.with_tenancy_using(...)` so `TenantManager::delete(...)` removes the tenant's DB, cache, locks, AND uploaded files together.
+
+### Concurrency Hardening
+- **Linearized LRU eviction vs. concurrent re-open**: `add_connection`, `purge`, and `remove_connection` are now strictly linearized under `TenantManager`'s pool state lock, eliminating a 1-in-1,000 race caught by the 50-tenant `max_open_tenants=4` scale storm where an idle eviction could remove a connection just re-added by another thread.
+
 ## [0.1.1] - 2026-12-03
 
 ### Added

@@ -46,6 +46,7 @@ pub mod manager;
 pub mod middleware;
 pub mod provider;
 pub mod queue;
+pub mod storage;
 pub mod testing;
 
 use std::future::Future;
@@ -72,6 +73,7 @@ pub use manager::{TenantManager, global_manager, set_global_manager};
 pub use middleware::{RequestTenantResolver, ResolveTenantMiddleware};
 pub use provider::TenantedServiceProvider;
 pub use queue::TenantQueueMiddleware;
+pub use storage::TenantedStorage;
 
 /// Resolve the active [`TenantManager`] from the current `laravel::Application` container (or
 /// fallback global manager).
@@ -202,6 +204,22 @@ pub fn cache() -> laravel::Result<TenantedCache> {
 pub fn cache_store(store_name: &str) -> laravel::Result<TenantedCache> {
     let repo = laravel::cache::store(store_name)?;
     TenantedCache::for_current(repo, "tenant")
+}
+
+/// Return a tenant-scoped storage wrapper around the application's default `laravel::storage::Disk`
+/// (automatically prefixing all paths with `tenants/{id}/` and rejecting path traversal).
+/// Fails closed with [`TenantedError::NoTenant`] if no tenant is active.
+pub fn storage() -> laravel::Result<TenantedStorage> {
+    let disk = laravel::storage::default_disk()?;
+    TenantedStorage::for_current(disk, "tenant", "tenants")
+}
+
+/// Return a tenant-scoped storage wrapper around a named `laravel::storage::Disk` (e.g. `"s3"`,
+/// `"public"`, `"local"`, or `"laravel_cloud"`), automatically prefixing all paths with
+/// `tenants/{id}/` and rejecting path traversal.
+pub fn storage_disk(disk_name: &str) -> laravel::Result<TenantedStorage> {
+    let disk = laravel::storage::disk(disk_name)?;
+    TenantedStorage::for_current(disk, "tenant", "tenants")
 }
 
 /// Explicitly provision and migrate a new tenant database.

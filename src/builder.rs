@@ -347,6 +347,19 @@ impl TenancyBuilder {
         self
     }
 
+    /// Set the prefix used by [`crate::TenantedStorage`] (default `"tenants"` → `tenants/{id}/...`).
+    pub fn storage_prefix(&mut self, prefix: impl Into<String>) -> &mut Self {
+        self.config.storage_prefix = prefix.into();
+        self
+    }
+
+    /// Automatically delete a tenant's storage directory (`{storage_prefix}/{id}`) on `disk_name`
+    /// whenever `TenantManager::delete(...)` removes a tenant.
+    pub fn cleanup_storage_disk(&mut self, disk_name: impl Into<String>) -> &mut Self {
+        self.config.cleanup_storage_disks.push(disk_name.into());
+        self
+    }
+
     /// Direct mutable access to the underlying [`TenantConfig`] for advanced customization.
     pub fn config_mut(&mut self) -> &mut TenantConfig {
         &mut self.config

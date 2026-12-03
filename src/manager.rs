@@ -257,11 +257,11 @@ impl TenantManager {
     }
 
     fn unpin_and_purge_excess(&self, clean: &str) -> Vec<String> {
-        let evicted = {
-            let mut st = self.state.lock().unwrap();
-            st.unpin(clean);
-            st.pop_idle_evictions(self.config.max_open_tenants)
-        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.unpin(clean);
+        let evicted = st.pop_idle_evictions(self.config.max_open_tenants);
+        // Linearize `purge` + `remove_connection` with `state` so a concurrent re-open of
+        // `old_tid` can never add a fresh connection before this eviction removes it!
         for old_tid in &evicted {
             let old_name = format!("{}{}", self.config.connection_prefix, old_tid);
             self.db.purge(&old_name);
@@ -582,52 +582,92 @@ impl TenantManager {
             )));
         }
 
-        let already_open = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.lru.iter().any(|t| t == clean)
-        };
-
-        let conn = if already_open && let Ok(existing) = self.db.connection(&conn_name) {
-            existing
-        } else {
-            let url = self.config.render_url(clean)?;
-            if self.config.create_local_dirs {
-                ensure_local_sqlite_parent_dir(&url);
-            }
-            let mut cc = ConnectionConfig::new(url.clone())
-                .max_connections(self.config.max_connections_per_tenant);
-
-            if !self.config.init_sql.is_empty() {
-                for &sql in &self.config.init_sql {
-                    cc = cc.initialize(sql);
+        // Prepare connection config outside `self.state` lock (so directory creation never blocks
+        // fast-path readers on other tenants).
+        let prepared_cc = {
+            let open_now = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.lru.iter().any(|t| t == clean)
+            };
+            if open_now && self.db.connection(&conn_name).is_ok() {
+                None
+            } else {
+                let url = self.config.render_url(clean)?;
+                if self.config.create_local_dirs {
+                    ensure_local_sqlite_parent_dir(&url);
                 }
-            } else if url.starts_with("sqlite:") {
-                if url.contains("vfs=litevault") || url.contains("vfs=s3ltx") {
-                    cc = cc
-                        .initialize("PRAGMA busy_timeout = 15000")
-                        .initialize("PRAGMA foreign_keys = ON");
-                } else {
-                    // Set `busy_timeout` FIRST so `journal_mode = WAL` waits cleanly on busy locks!
-                    cc = cc
-                        .initialize("PRAGMA busy_timeout = 5000")
-                        .initialize("PRAGMA journal_mode = WAL")
-                        .initialize("PRAGMA synchronous = NORMAL")
-                        .initialize("PRAGMA foreign_keys = ON");
-                }
-            }
+                let mut cc = ConnectionConfig::new(url.clone())
+                    .max_connections(self.config.max_connections_per_tenant);
 
-            self.db.add_connection(conn_name.clone(), cc);
-            match self.db.connection(&conn_name) {
-                Ok(c) => c,
-                Err(e) => {
-                    self.db.remove_connection(&conn_name);
-                    return Err(e);
+                if !self.config.init_sql.is_empty() {
+                    for &sql in &self.config.init_sql {
+                        cc = cc.initialize(sql);
+                    }
+                } else if url.starts_with("sqlite:") {
+                    if url.contains("vfs=litevault") || url.contains("vfs=s3ltx") {
+                        cc = cc
+                            .initialize("PRAGMA busy_timeout = 15000")
+                            .initialize("PRAGMA foreign_keys = ON");
+                    } else {
+                        // Set `busy_timeout` FIRST so `journal_mode = WAL` waits cleanly on busy locks!
+                        cc = cc
+                            .initialize("PRAGMA busy_timeout = 5000")
+                            .initialize("PRAGMA journal_mode = WAL")
+                            .initialize("PRAGMA synchronous = NORMAL")
+                            .initialize("PRAGMA foreign_keys = ON");
+                    }
                 }
+                Some(cc)
             }
         };
 
-        let (needs_migration, evicted, guard) = {
-            let mut st = self.state.lock().unwrap();
+        // Atomically register (if needed), pin, touch LRU, and purge/remove any evicted idle pools
+        // while holding `self.state` so eviction and re-open can NEVER race!
+        let (conn, needs_migration, evicted, guard) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let already_open = st.lru.iter().any(|t| t == clean);
+            let conn = if already_open && let Ok(existing) = self.db.connection(&conn_name) {
+                existing
+            } else {
+                let cc = match prepared_cc {
+                    Some(cc) => cc,
+                    None => {
+                        let url = self.config.render_url(clean)?;
+                        if self.config.create_local_dirs {
+                            ensure_local_sqlite_parent_dir(&url);
+                        }
+                        let mut cc = ConnectionConfig::new(url.clone())
+                            .max_connections(self.config.max_connections_per_tenant);
+                        if !self.config.init_sql.is_empty() {
+                            for &sql in &self.config.init_sql {
+                                cc = cc.initialize(sql);
+                            }
+                        } else if url.starts_with("sqlite:") {
+                            if url.contains("vfs=litevault") || url.contains("vfs=s3ltx") {
+                                cc = cc
+                                    .initialize("PRAGMA busy_timeout = 15000")
+                                    .initialize("PRAGMA foreign_keys = ON");
+                            } else {
+                                cc = cc
+                                    .initialize("PRAGMA busy_timeout = 5000")
+                                    .initialize("PRAGMA journal_mode = WAL")
+                                    .initialize("PRAGMA synchronous = NORMAL")
+                                    .initialize("PRAGMA foreign_keys = ON");
+                            }
+                        }
+                        cc
+                    }
+                };
+                self.db.add_connection(conn_name.clone(), cc);
+                match self.db.connection(&conn_name) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.db.remove_connection(&conn_name);
+                        return Err(e);
+                    }
+                }
+            };
+
             st.touch_lru(clean);
             let guard = if pin {
                 st.pin(clean);
@@ -636,16 +676,18 @@ impl TenantManager {
                 None
             };
             let evicted = st.pop_idle_evictions(self.config.max_open_tenants);
+            for old_tid in &evicted {
+                let old_name = format!("{}{}", self.config.connection_prefix, old_tid);
+                self.db.purge(&old_name);
+                self.db.remove_connection(&old_name);
+            }
             let nm = run_lazy
                 && !self.config.migrations.is_empty()
                 && !st.migrated.contains(clean);
-            (nm, evicted, guard)
+            (conn, nm, evicted, guard)
         };
 
         for old_tid in evicted {
-            let old_name = format!("{}{}", self.config.connection_prefix, old_tid);
-            self.db.purge(&old_name);
-            self.db.remove_connection(&old_name);
             if Context::current().is_some() {
                 let _ = TenantEvicted { tenant: old_tid }.dispatch().await;
             }
@@ -699,14 +741,34 @@ impl TenantManager {
         )
     }
 
+    /// Return a tenant-scoped storage wrapper around the application's default `laravel::storage::Disk`
+    /// (`{storage_prefix}/{tenant_id}/...`), failing closed if no tenant is active.
+    pub fn storage(&self) -> laravel::Result<crate::storage::TenantedStorage> {
+        let disk = laravel::storage::default_disk()?;
+        crate::storage::TenantedStorage::for_current(
+            disk,
+            &self.config.context_key,
+            self.config.storage_prefix.clone(),
+        )
+    }
+
+    /// Return a tenant-scoped storage wrapper around a named `laravel::storage::Disk` (e.g. `"s3"`
+    /// or `"public"`), failing closed if no tenant is active.
+    pub fn storage_disk(&self, disk_name: &str) -> laravel::Result<crate::storage::TenantedStorage> {
+        let disk = laravel::storage::disk(disk_name)?;
+        crate::storage::TenantedStorage::for_current(
+            disk,
+            &self.config.context_key,
+            self.config.storage_prefix.clone(),
+        )
+    }
+
     /// Evict and close one tenant's connection pool cleanly.
     pub fn evict(&self, tenant_id: &str) -> laravel::Result<()> {
         let clean = sanitize_tenant_id(tenant_id)?;
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
-        {
-            let mut st = self.state.lock().unwrap();
-            st.lru.retain(|t| t != &clean);
-        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.lru.retain(|t| t != &clean);
         self.db.purge(&conn_name);
         self.db.remove_connection(&conn_name);
         Ok(())
@@ -728,16 +790,31 @@ impl TenantManager {
 
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.lru.retain(|t| t != &clean);
             st.migrated.remove(&clean);
+            self.db.purge(&conn_name);
+            self.db.remove_connection(&conn_name);
         }
-        self.db.purge(&conn_name);
-        self.db.remove_connection(&conn_name);
 
         // Immediately invalidate all cached keys & locks for this tenant so recreating the same
         // slug later can never resurrect stale data from the deleted tenant.
         let _ = self.cache_epochs.bump_all(&clean);
+
+        // Clean up tenant directories on any storage disks opted into automatic cleanup.
+        if Context::current().is_some() && !self.config.cleanup_storage_disks.is_empty() {
+            for disk_name in &self.config.cleanup_storage_disks {
+                if let Ok(disk) = laravel::storage::disk(disk_name)
+                    && let Ok(scoped) = crate::storage::TenantedStorage::for_tenant(
+                        disk,
+                        &clean,
+                        self.config.storage_prefix.clone(),
+                    )
+                {
+                    let _ = scoped.delete_tenant_root().await;
+                }
+            }
+        }
 
         if let Some(ref deleter) = self.config.delete_fn {
             deleter(&clean)?;
@@ -779,10 +856,8 @@ impl TenantManager {
 
     /// Evict and close all currently open tenant connection pools (useful on graceful shutdown).
     pub fn evict_all(&self) -> usize {
-        let all: Vec<String> = {
-            let mut st = self.state.lock().unwrap();
-            st.lru.drain(..).collect()
-        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let all: Vec<String> = st.lru.drain(..).collect();
         let n = all.len();
         for tid in all {
             let conn_name = format!("{}{}", self.config.connection_prefix, tid);
