@@ -1,12 +1,12 @@
 //! Native `laravel::event::Event` lifecycle events dispatched as tenants are entered, exited,
-//! created, migrated, and evicted.
+//! created, migrated, evicted, and deleted.
 //!
 //! All tenancy lifecycle events are marked `#[event(at_dispatch)]` so listeners observe them
 //! immediately even if triggered while another database transaction is open.
 
 use laravel::event::Event;
 
-/// Dispatched immediately after entering a tenant scope (`tenancy::run` or `ResolveTenantMiddleware`).
+/// Dispatched immediately after entering a tenant scope (`laravel_tenanted::run` or `ResolveTenantMiddleware`).
 #[derive(Debug, Clone, PartialEq, Eq, Event)]
 #[event(at_dispatch)]
 pub struct TenantEntered {
@@ -21,7 +21,7 @@ pub struct TenantExited {
     pub tenant: String,
 }
 
-/// Dispatched when a new tenant database is explicitly provisioned via `tenancy::create` or `tenant:create`.
+/// Dispatched when a new tenant database is explicitly provisioned via `laravel_tenanted::create` or `tenant:create`.
 #[derive(Debug, Clone, PartialEq, Eq, Event)]
 #[event(at_dispatch)]
 pub struct TenantCreated {
@@ -44,7 +44,7 @@ pub struct TenantEvicted {
     pub tenant: String,
 }
 
-/// Dispatched after a tenant database is deleted via `tenancy::delete` or `tenant:delete`.
+/// Dispatched after a tenant database is deleted via `laravel_tenanted::delete` or `tenant:delete`.
 #[derive(Debug, Clone, PartialEq, Eq, Event)]
 #[event(at_dispatch)]
 pub struct TenantDeleted {

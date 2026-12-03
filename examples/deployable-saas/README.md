@@ -8,7 +8,7 @@ A complete, production-structured `laravel-rust` multi-tenant SaaS application b
 - **Central Shared Models** — `BillingPlan` (`#[model(connection = "central")]`) works everywhere alongside tenanted `Invoice` models.
 - **Fail-Closed Safety** — `TenantConfig::require_tenant()` + `auto_create(false)` blocks untenant-scoped queries (`NoTenant`), rejects unknown tenants (`404`), and blocks path traversal (`400`).
 - **Route Model Binding & Per-Tenant Validation** — `GET /api/invoices/{invoice}` enforces zero cross-tenant IDOR (`404`), and `unique(Invoice::label)` enforces uniqueness strictly inside each tenant's database.
-- **Queue Jobs & Cache** — `SendInvoiceReceipt` uses `TenantQueueMiddleware::required()` (propagated via `laravel::context`), and `CACHE_STORE=tenanted` isolates cache keys per tenant.
+- **Queue Jobs & Cache** — `SendInvoiceReceipt` uses `TenantQueueMiddleware::required()` (propagated via `laravel::context`), and `.with_tenancy_using(...)` automatically registers the `"tenanted"` default cache store to isolate cache keys per tenant.
 - **Native Artisan CLI** — `tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, `tenant:delete`.
 
 ---

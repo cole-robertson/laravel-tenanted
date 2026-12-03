@@ -10,7 +10,7 @@
 Inspired by Rails' `activerecord-tenanted` and built natively on `laravel-rust`'s own primitives (`DatabaseManager::using_connection`, `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::event`, and `#[derive(Status)]`), `laravel-tenanted` gives every customer their own isolated database while letting you write **100% ordinary `laravel-rust` code**.
 
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
-- **Fail-closed by default** — enable `.require_tenant()` so any accidental query outside a tenant scope errors immediately instead of leaking or mutating the wrong database.
+- **Fail-closed by default** — `.with_tenancy()` enables fail-closed mode automatically (or call `.require_tenant()` on manual `TenantConfig`) so any accidental query outside a tenant scope errors immediately instead of leaking or mutating the wrong database.
 - **Storage-agnostic** — works with **local SQLite** (default), **PostgreSQL**, **MySQL**, or **S3/R2-backed SQLite (LiteVault)** by changing a single URL template.
 - **Full-stack tenant isolation** — HTTP subdomain/header/custom resolution (with automatic `TrustHosts` & anti-spoofing), `Tenant` & `Option<Tenant>` controller extractors, automatic `laravel::context` propagation to queued jobs & structured logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()` / `storage_disk("s3")` with traversal protection), transactional schema migrations, in-flight-pinned LRU pool eviction, lifecycle events, and 5 native Artisan commands.
 
@@ -125,7 +125,7 @@ cargo run -- tenant:list
   pub struct BillingPlan { pub id: i64, pub name: String }
   ```
 - **Cache & atomic locks** — `laravel::cache::put("banner", "Hi", ...)` automatically namespaces keys to `tenant:{id}:banner` and flushes only the active tenant.
-- **File storage** — `laravel_tenanted::storage().put("exports/report.csv", bytes)` (or `storage_disk("s3")`) automatically prefixes paths to `tenants/{id}/...` and blocks path traversal.
+- **File storage** — `laravel_tenanted::storage()?.put("exports/report.csv", bytes).await?` (or `storage_disk("s3")?`) automatically prefixes paths to `tenants/{id}/...` and blocks path traversal.
 - **Background jobs** — add `laravel_tenanted::TenantQueueMiddleware::required()` on any `#[laravel::queue::job]` and dispatched jobs automatically restore the dispatching tenant via `laravel::context`.
 - **Inertia + Org Switcher** — use `t.session("active_org")` to resolve tenants from the signed Laravel session cookie (see [Inertia Org Switcher Guide](docs/inertia-org-switcher.md)).
 

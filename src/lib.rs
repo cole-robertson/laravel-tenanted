@@ -113,9 +113,12 @@ pub async fn manager() -> laravel::Result<Arc<TenantManager>> {
 }
 
 /// Return the validated tenant ID active in the current scope (or `None` when outside a tenant
-/// scope or inside [`landlord`]).
+/// scope or inside [`without_tenant`]).
 pub fn current() -> Option<String> {
-    manager::active_tenant("tenant")
+    let key = global_manager()
+        .map(|m| m.config.context_key.clone())
+        .unwrap_or_else(|| "tenant".into());
+    manager::active_tenant(&key)
 }
 
 /// Backwards-compatible alias for [`current`].
@@ -228,29 +231,41 @@ pub async fn table(name: impl Into<String>) -> laravel::Result<Builder> {
 /// Fails closed with [`TenantedError::NoTenant`] if no tenant is active.
 pub fn cache() -> laravel::Result<TenantedCache> {
     let repo = laravel::cache::manager().default_store()?;
-    TenantedCache::for_current(repo, "tenant")
+    let key = global_manager()
+        .map(|m| m.config.context_key.clone())
+        .unwrap_or_else(|| "tenant".into());
+    TenantedCache::for_current(repo, &key)
 }
 
 /// Return a tenant-scoped cache wrapper around a named `laravel::cache` store (e.g. `"redis"`).
 pub fn cache_store(store_name: &str) -> laravel::Result<TenantedCache> {
     let repo = laravel::cache::store(store_name)?;
-    TenantedCache::for_current(repo, "tenant")
+    let key = global_manager()
+        .map(|m| m.config.context_key.clone())
+        .unwrap_or_else(|| "tenant".into());
+    TenantedCache::for_current(repo, &key)
 }
 
 /// Return a tenant-scoped storage wrapper around the application's default `laravel::storage::Disk`
-/// (automatically prefixing all paths with `tenants/{id}/` and rejecting path traversal).
+/// (automatically prefixing all paths with `{storage_prefix}/{id}/` and rejecting path traversal).
 /// Fails closed with [`TenantedError::NoTenant`] if no tenant is active.
 pub fn storage() -> laravel::Result<TenantedStorage> {
     let disk = laravel::storage::default_disk()?;
-    TenantedStorage::for_current(disk, "tenant", "tenants")
+    let (key, prefix) = global_manager()
+        .map(|m| (m.config.context_key.clone(), m.config.storage_prefix.clone()))
+        .unwrap_or_else(|| ("tenant".into(), "tenants".into()));
+    TenantedStorage::for_current(disk, &key, &prefix)
 }
 
 /// Return a tenant-scoped storage wrapper around a named `laravel::storage::Disk` (e.g. `"s3"`,
 /// `"public"`, `"local"`, or `"laravel_cloud"`), automatically prefixing all paths with
-/// `tenants/{id}/` and rejecting path traversal.
+/// `{storage_prefix}/{id}/` and rejecting path traversal.
 pub fn storage_disk(disk_name: &str) -> laravel::Result<TenantedStorage> {
     let disk = laravel::storage::disk(disk_name)?;
-    TenantedStorage::for_current(disk, "tenant", "tenants")
+    let (key, prefix) = global_manager()
+        .map(|m| (m.config.context_key.clone(), m.config.storage_prefix.clone()))
+        .unwrap_or_else(|| ("tenant".into(), "tenants".into()));
+    TenantedStorage::for_current(disk, &key, &prefix)
 }
 
 /// Explicitly provision and migrate a new tenant database.

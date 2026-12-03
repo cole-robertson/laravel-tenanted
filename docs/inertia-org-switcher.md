@@ -36,6 +36,7 @@ pub fn configure() -> ApplicationBuilder {
             t.session("active_org")
                 .central_connection("central")
                 .auto_create(false)
+                .allow_untenanted_cache() // lets /login rate limiting run outside a tenant scope
                 .cleanup_storage_disk("local")
                 .create_table("projects", |table| {
                     table.id();

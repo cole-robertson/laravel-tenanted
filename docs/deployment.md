@@ -60,7 +60,7 @@ RUN mkdir -p /data/tenants
 ENV APP_ENV=production
 ENV APP_URL=https://myapp.com
 ENV TENANT_BASE_DOMAIN=myapp.com
-ENV TENANT_DATABASE_URL_TEMPLATE="sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc"
+ENV TENANT_DATABASE_URL="sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc"
 
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=3s CMD curl -fsS http://127.0.0.1:8000/health || exit 1
@@ -82,11 +82,11 @@ docker run -d --name my-saas \
 
 ## 5. Production Checklist
 
-- **Enable `.require_tenant()`** — Guarantees no controller, job, or command can accidentally query a tenanted model outside a tenant scope.
-- **Enable `.auto_create(false)` in production** — Prevents random bots hitting `spam1234.myapp.com` from creating thousands of empty tenant databases on disk! Provision customers explicitly during onboarding via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
+- **Keep fail-closed mode enabled** — `.with_tenancy()` enables `require_tenant` by default (or call `TenantConfig::require_tenant()` if registering manually), guaranteeing no controller, job, or command can accidentally query a tenanted model outside a tenant scope.
+- **Keep `.auto_create(false)` in production** — `.with_tenancy()` sets `auto_create(false)` automatically when `APP_ENV=production`, preventing random bots hitting `spam1234.myapp.com` from creating thousands of empty tenant databases on disk! Provision customers explicitly during onboarding via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
 - **Size `max_open_tenants`** — Each open SQLite pool keeps a handful of file descriptors (`max_connections_per_tenant`) and SQLite page cache in RAM. `64`–`256` works smoothly on 512 MB–2 GB containers; raise `ulimit -n` if you run higher.
 - **Run eager migrations on deploy** — Execute `my-saas tenant:migrate --all` as a release/pre-start hook so every tenant schema is upgraded before traffic hits.
-- **Isolate your cache** — Use `CACHE_STORE=tenanted` or `laravel_tenanted::cache()` so tenant responses never collide in shared Redis/memory caches.
+- **Isolate your cache** — `.with_tenancy()` automatically registers the in-memory `"tenanted"` default cache store (`tenant:{id}:*`). For multi-instance deployments sharing **Redis**, wrap it with `laravel_tenanted::cache_store("redis")?` (or `TenantedCacheStore::new(redis_store)`).
 - **Backups & offboarding:**
   - For local SQLite, back up `/data/tenants/` continuously (e.g. `litevault replicate --tenants-dir /data/tenants --per-tenant-key` or Litestream) — every tenant is an independent `.sqlite3` file you can restore or export individually!
   - For GDPR / customer offboarding, run `my-saas tenant:delete <tenant> --force` (or wire `TenantConfig::on_delete` to `DROP DATABASE` / `litevault shred`).

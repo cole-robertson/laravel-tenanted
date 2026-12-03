@@ -105,16 +105,17 @@ pub struct TenantConfig {
     pub url_template: String,
     /// Prefix for dynamic `DatabaseManager` connection names (default `"tenant_"` -> `"tenant_acme"`).
     pub connection_prefix: String,
-    /// Optional explicit landlord (central) connection name used by `tenancy::landlord(...)`.
+    /// Optional explicit central (shared) connection name used by `laravel_tenanted::without_tenant(...)`.
     /// When `None`, `TenantManager` captures the app's original default connection name at boot.
     pub landlord_connection: Option<String>,
     /// When `true`, `TenantManager` sets the default database connection to a fail-closed sentinel
     /// so any accidental query (`Model::query()`, `create!(...)`, `db::table(...)`) outside a
-    /// tenant scope immediately errors instead of silently touching the landlord database.
+    /// tenant scope immediately errors instead of silently touching the central database.
     pub require_tenant: bool,
-    /// When `true` (default), entering an unprovisioned tenant creates and migrates its database
-    /// lazily on first access. When `false`, entering a non-existent tenant returns
-    /// [`TenantedError::TenantNotFound`] until explicitly provisioned via `tenancy::create(...)`.
+    /// When `true` (default on `TenantConfig::new`; `false` in production on `from_env()`), entering
+    /// an unprovisioned tenant creates and migrates its database lazily on first access. When `false`,
+    /// entering a non-existent tenant returns [`TenantedError::TenantNotFound`] until explicitly
+    /// provisioned via `laravel_tenanted::create(...)`.
     pub auto_create: bool,
     /// Key written to `laravel::context` inside a tenant scope (default `"tenant"`).
     /// Automatically attaches `tenant=<id>` to structured logs and propagates to `laravel::queue` jobs.
@@ -232,9 +233,9 @@ impl TenantConfig {
 
     /// Enable fail-closed mode (equivalent to Rails' `ActiveRecord::Tenanted::NoTenantError`).
     ///
-    /// Any query executed outside `tenancy::run(...)`, `ResolveTenantMiddleware`, or
-    /// `tenancy::landlord(...)` fails immediately instead of silently writing to the default DB.
-    /// Models marked `#[model(connection = "landlord")]` continue working everywhere.
+    /// Any query executed outside `laravel_tenanted::run(...)`, `ResolveTenantMiddleware`, or
+    /// `laravel_tenanted::without_tenant(...)` fails immediately instead of silently writing to the
+    /// default DB. Models marked `#[model(connection = "central")]` continue working everywhere.
     pub fn require_tenant(mut self) -> Self {
         self.require_tenant = true;
         self
@@ -270,7 +271,7 @@ impl TenantConfig {
     }
 
     /// Add one ordered tenant migration — accepts either a [`TenantMigration`] (schema blueprint
-    /// or named SQL) or a raw SQL string (`&'static str` / `String`).
+    /// or named SQL) or a static SQL string (`&'static str`).
     pub fn migration(mut self, migration: impl IntoTenantMigration) -> Self {
         let idx = self.migrations.len();
         self.migrations.push(migration.into_tenant_migration(idx));

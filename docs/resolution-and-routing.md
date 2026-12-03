@@ -44,7 +44,22 @@ laravel::Application::configure()
     })
 ```
 
-### 3. Custom Resolver Closure (`resolve_tenant`)
+### 3. Signed Session Resolution (`t.session("active_org")`)
+
+Ideal for SaaS apps with a sidebar organization/account switcher (including Inertia + React apps):
+
+```rust
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.session("active_org")
+            .central_connection("central")
+            .auto_create(false);
+    })
+```
+
+`t.session("active_org")` automatically attaches `ResolveTenantMiddleware` to the **`web` middleware group** (running right after `StartSession`) so it reads the active tenant from the encrypted Laravel session cookie. Public routes (`/login`, `/register`) pass through cleanly when the session key is absent. See the [Inertia + React Org Switcher Guide](inertia-org-switcher.md) for a full walkthrough including Super Admin org switching.
+
+### 4. Custom Resolver Closure (`resolve_tenant`)
 
 The direct Rust equivalent of `activerecord-tenanted`'s `tenant_resolver = ->(request) { ... }`. Return `Some(tenant_id)` for tenant requests, or `None` for public/marketing/health routes:
 
@@ -70,10 +85,10 @@ laravel::Application::configure()
 
 Most SaaS apps serve public routes (`/`, `/health`, `/signup`, `/webhooks/stripe`) alongside tenant routes (`/invoices`, `/settings`).
 
-The cleanest `laravel-rust` pattern:
+The cleanest `laravel-rust` pattern (already enabled by default when using `.with_tenancy()` / `.with_tenancy_using(...)`):
 
-1. Configure `TenantConfig::require_tenant()` (fail-closed DB layer).
-2. Configure `ResolveTenantMiddleware::...().optional()` globally.
+1. Keep fail-closed DB protection enabled (`t.require_tenant(true)`, the default — or `TenantConfig::require_tenant()` if wiring manually).
+2. Keep `ResolveTenantMiddleware` optional (the default on `.with_tenancy()` — or `.optional()` when wiring manually).
 3. Use `tenant: Option<Tenant>` on public routes and `tenant: Tenant` on tenant routes:
 
 ```rust
@@ -92,7 +107,7 @@ async fn list_invoices(tenant: Tenant) -> laravel::Result<Json<serde_json::Value
 }
 ```
 
-Even if a developer forgets to add `tenant: Tenant` on a tenant route, `Invoice::query()` still fails closed with `TenantedError::NoTenant` instead of leaking data.
+Even if a developer forgets to add `tenant: Tenant` on a tenant route, `Invoice::query()` still fails closed against the `NO_TENANT_CONNECTION` sentinel (`TenantedError::is_no_tenant(&err) == true`) instead of leaking data.
 
 ---
 

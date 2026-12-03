@@ -7,7 +7,7 @@ use std::fmt;
 /// is enabled. Any accidental query (`Model::query()`, `create!(...)`, `db::table(...)`,
 /// `db::query!(...)`) executed outside a tenant scope fails closed with an unmistakable message.
 pub const NO_TENANT_CONNECTION: &str =
-    "no_active_tenant (wrap with ResolveTenantMiddleware or tenancy::run)";
+    "no_active_tenant (wrap with ResolveTenantMiddleware or laravel_tenanted::run)";
 
 /// Typed tenancy errors with native `laravel-rust` HTTP status mapping.
 ///
@@ -15,7 +15,7 @@ pub const NO_TENANT_CONNECTION: &str =
 /// HTTP status code (`400`, `404`, `409`, or `500`) in JSON or HTML responses.
 #[derive(Debug, Clone, PartialEq, Eq, laravel::errors::Status)]
 pub enum TenantedError {
-    /// Code requiring an active tenant ran outside a tenant scope (`tenancy::run` / middleware).
+    /// Code requiring an active tenant ran outside a tenant scope (`laravel_tenanted::run` / middleware).
     #[status(500)]
     NoTenant,
 
@@ -31,7 +31,7 @@ pub enum TenantedError {
     #[status(404)]
     TenantNotFound { tenant: String },
 
-    /// `tenancy::create(...)` / `tenant:create` was called for a tenant that already exists.
+    /// `laravel_tenanted::create(...)` / `tenant:create` was called for a tenant that already exists.
     #[status(409)]
     TenantAlreadyExists { tenant: String },
 
@@ -68,7 +68,7 @@ impl fmt::Display for TenantedError {
         match self {
             Self::NoTenant => write!(
                 f,
-                "no active tenant in scope — wrap with ResolveTenantMiddleware or tenancy::run(...)"
+                "no active tenant in scope — wrap with ResolveTenantMiddleware or laravel_tenanted::run(...)"
             ),
             Self::MissingTenant => write!(
                 f,

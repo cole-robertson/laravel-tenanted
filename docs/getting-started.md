@@ -110,6 +110,7 @@ With `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automati
 | `TENANT_REQUIRE` | `true` | Fail closed on queries outside a tenant scope |
 | `TENANT_MAX_OPEN` | `64` | LRU cap on open tenant pools in RAM |
 | `TENANT_MAX_CONNECTIONS` | `4` | Max connections per open tenant pool |
+| `TENANT_CONTEXT_KEY` | `tenant` | `laravel::context` key used for logs, jobs, cache & storage |
 | `TENANT_CENTRAL_CONNECTION` | *(unset)* | Central DB connection name for `without_tenant(...)` |
 
 <details>
@@ -146,7 +147,7 @@ laravel::Application::configure()
 
 ### 3. Provision Your First Tenant
 
-If `auto_create(true)` (default), the first request to `acme.myapp.com` creates and migrates `storage/tenants/acme/main.sqlite3` automatically.
+When `auto_create(true)` (default locally; defaults to `false` when `APP_ENV=production`), the first request to `acme.myapp.com` creates and migrates `storage/tenants/acme/main.sqlite3` automatically.
 
 If `auto_create(false)` (recommended for production SaaS where tenants sign up through a provisioning flow):
 
