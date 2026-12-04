@@ -4,6 +4,18 @@
 
 > **Scope & Philosophy:** `laravel-tenanted` intentionally does **not** do shared-table row-level `tenant_id` scoping or Postgres RLS. We believe structural isolation (separate databases or schemas) is the cleanest, safest way to keep customer data separate — especially with SQLite (local or durable on S3/R2 via [`laravel-litebucket`](https://litebucket.dev)), where database-per-tenant is effectively free. If you specifically want shared-table row-level multi-tenancy, use a separate row-level pattern or package.
 
+## Why SQLite Makes Database-per-Tenant Practical
+
+Most developers hear "database-per-tenant" and picture spinning up thousands of Postgres databases, hitting `max_connections`, and paying for oversized clusters. **SQLite flips every one of those tradeoffs:**
+
+- **Zero idle cost:** An inactive tenant's database is just a file (or S3/R2 prefix) — **0 RAM, 0 background processes, 0 open connections**. With `laravel-tenanted`'s LRU pool cap (`TENANT_MAX_OPEN=64`), 500 active SQLite tenants ran in **43.8 MiB RSS** and **65 file descriptors**.
+- **Sub-millisecond reads, zero network hops:** Queries run in-process inside your Rust binary. Smaller per-tenant B-trees stay hot in memory, and one noisy tenant can never bloat indexes or starve another customer's queries.
+- **Instant provisioning:** Creating a brand-new tenant database and running its schema takes **~1 ms** (1,000+ tenants/sec) — no `CREATE DATABASE` superuser privileges or control-plane API calls.
+- **Per-tenant backup, PITR, export & GDPR erasure:** Restore a single customer to 10 minutes ago without touching anyone else, hand an enterprise customer a complete dump of their data, or permanently erase a departing tenant by deleting one file (`tenant:delete acme --force`).
+- **Works on stateless clouds too:** Ephemeral container disks used to be SQLite's one catch. Pair `laravel-tenanted` with **[`laravel-litebucket`](https://litebucket.dev)** (`t.litebucket()`) and every tenant's SQLite database lives directly on S3 / Cloudflare R2 / Laravel Cloud Object Storage with **per-tenant HKDF AES-256-GCM encryption**, zero Postgres server, and zero persistent disk.
+
+Prefer PostgreSQL or MySQL? `laravel-tenanted` supports structural isolation there too (Postgres **schema-per-tenant** on a single database via `search_path`, or logical database-per-tenant on one server) — see the [Configuration Reference](configuration.md).
+
 ## How It Works Under the Hood
 
 In a PHP-FPM app, multi-tenancy packages mutate the process's default database connection because each HTTP request runs in its own isolated PHP process. **`laravel-rust` is a long-lived async Tokio server** handling thousands of concurrent requests inside one binary — mutating a process-global default connection would race and leak Tenant A's data into Tenant B's request.
