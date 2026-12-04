@@ -25,18 +25,18 @@ Inspired by Rails' `activerecord-tenanted` and built natively on `laravel-rust`'
 ```toml
 # SQLite (default — ideal for local-first, VPS, Kamal, Fly.io, edge, or LiteBucket):
 [dependencies]
-laravel-tenanted = "0.1"
+laravel-tenanted = "0.2"
 
 # PostgreSQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.1", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
 
 # MySQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.1", default-features = false, features = ["mysql"] }
+laravel-tenanted = { version = "0.2", default-features = false, features = ["mysql"] }
 ```
 
-Requires `laravel-rust` `0.1.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV).
+Requires `laravel-rust` `0.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV).
 
 ---
 
@@ -144,7 +144,7 @@ cargo run -- tenant:list
 | **Local SQLite** *(default)* | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | Single-box VPS, Kamal, Fly.io volumes, local-first, edge devices |
 | **PostgreSQL** | `postgres://user:pass@host/tenant_{tenant}` | Laravel Cloud, managed Postgres clusters, stateless containers |
 | **MySQL** | `mysql://user:pass@host/tenant_{tenant}` | Managed MySQL / PlanetScale |
-| **LiteBucket (S3/R2 SQLite VFS)** | `laravel_rust_litebucket::tenanted_database_url("tenants/{tenant}/main")` | Ephemeral containers with SQLite-per-tenant + per-tenant HKDF encryption |
+| **LiteBucket (S3/R2 SQLite VFS)** | `laravel-litebucket` (`t.litebucket()`) | Ephemeral containers with SQLite-per-tenant + per-tenant HKDF encryption |
 
 ---
 
