@@ -218,9 +218,9 @@ Application::configure()
 
 ---
 
-### Recipe C — PostgreSQL Database-per-Tenant
+### Recipe C — PostgreSQL Structural Isolation (Schema-per-Tenant on One Database)
 
-Disable the default SQLite feature so SQLite isn't even compiled, point `database(...)` at Postgres, and wire `check_exists`, `discover_tenants`, and `on_delete` against your central Postgres admin connection:
+`laravel-tenanted` is built for **structural isolation** (zero `tenant_id` columns, zero row-level scoping bugs). While SQLite + `laravel-litebucket` is the primary target where database-per-tenant is genuinely free, on **PostgreSQL** you should usually isolate tenants by **schema inside a single Postgres database** (one server, one database — works on Laravel Cloud Postgres, Neon, and RDS without `CREATEDB` permissions):
 
 ```toml
 [dependencies]
@@ -231,27 +231,32 @@ laravel-tenanted = { version = "0.2", default-features = false, features = ["pos
 ```rust
 Application::configure()
     .with_tenancy_using(|t| {
-        t.database("postgres://app:secret@db.internal:5432/tenant_{tenant}")
+        // One Postgres server, ONE database (`myapp`), isolated schema per tenant via `search_path`:
+        t.database("postgres://app:secret@db.internal:5432/myapp?options=-c%20search_path%3D%22tenant_{tenant}%22")
             .central_connection("central")
             .subdomain("myapp.com")
             .auto_create(false)
             .max_open_tenants(32)
-            .max_connections_per_tenant(5)
+            .max_connections_per_tenant(2)
             .check_exists(|tenant_id| {
-                // Verify the tenant exists in your central organizations table
-                // (or query `pg_database WHERE datname = 'tenant_<id>'`)
+                // Verify the tenant schema exists in `information_schema.schemata`
+                // (or check your central `organizations` table)
                 Ok(true)
             })
             .discover_tenants(|| {
-                // Return active tenant slugs for `tenant:list` and `tenant:migrate --all`
+                // Query active tenant slugs from your central `organizations` table
                 Ok(vec!["acme".into(), "globex".into()])
             })
             .on_delete(|tenant_id| {
-                tracing::info!(tenant = tenant_id, "drop Postgres DB tenant_{tenant_id}");
+                tracing::info!(tenant = tenant_id, "DROP SCHEMA IF EXISTS \"tenant_{tenant_id}\" CASCADE");
                 Ok(())
             });
     })
 ```
+
+> **Enterprise alternative (logical DB-per-tenant on one server):** If compliance requires separate logical databases on the same Postgres server (`CREATE DATABASE tenant_acme`, similar to PHP Laravel's `stancl/tenancy`), point `t.database(...)` at `"postgres://app:secret@db.internal:5432/tenant_{tenant}"` instead.
+>
+> **Looking for shared-table `tenant_id` / Postgres RLS?** That's a different architectural model — `laravel-tenanted` intentionally focuses on structural isolation (separate databases or schemas).
 
 ---
 

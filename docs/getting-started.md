@@ -1,6 +1,8 @@
 # Getting Started & Architecture
 
-`laravel-tenanted` brings **database-per-tenant** multi-tenancy to `laravel-rust` without forcing custom query wrappers, global locks, or process-per-tenant compromises.
+`laravel-tenanted` is built around **structural isolation by default** — every customer gets their own isolated database (SQLite-first, like Basecamp's `activerecord-tenanted`, or an isolated Postgres schema/database) without custom query wrappers, global scopes, or `WHERE tenant_id = ?` bugs.
+
+> **Scope & Philosophy:** `laravel-tenanted` intentionally does **not** do shared-table row-level `tenant_id` scoping or Postgres RLS. We believe structural isolation (separate databases or schemas) is the cleanest, safest way to keep customer data separate — especially with SQLite (local or durable on S3/R2 via [`laravel-litebucket`](https://litebucket.dev)), where database-per-tenant is effectively free. If you specifically want shared-table row-level multi-tenancy, use a separate row-level pattern or package.
 
 ## How It Works Under the Hood
 

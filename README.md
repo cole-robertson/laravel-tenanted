@@ -5,13 +5,15 @@
 [![CI](https://github.com/cole-robertson/laravel-tenanted/actions/workflows/ci.yml/badge.svg)](https://github.com/cole-robertson/laravel-tenanted/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Database-per-tenant multi-tenancy for [Laravel for Rust (`laravel-rust`)](https://github.com/laravel/rust-framework).**
+**Structural multi-tenancy (database-per-tenant) for [Laravel for Rust (`laravel-rust`)](https://github.com/laravel/rust-framework).**
 
 **[Docs (`tenanted.dev`)](https://tenanted.dev)** · **[Live Org Switcher Demo (`demo.tenanted.dev`)](https://demo.tenanted.dev/login)** · **[crates.io](https://crates.io/crates/laravel-tenanted)** · **[docs.rs](https://docs.rs/laravel-tenanted)**
 
 > **Try it live on Laravel Cloud:** Open [**demo.tenanted.dev**](https://demo.tenanted.dev/login) and click **Cole Admin** (Super Admin), **Alice Mercer**, or **Bob Vance** to switch between isolated per-tenant SQLite databases (`storage/tenants/{slug}/main.sqlite3`) and provision new organizations on the fly.
 
-Inspired by Rails' `activerecord-tenanted` and built natively on `laravel-rust`'s own primitives (`DatabaseManager::using_connection`, `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::event`, and `#[derive(Status)]`), `laravel-tenanted` gives every customer their own isolated database while letting you write **100% ordinary `laravel-rust` code**.
+Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) and built natively on `laravel-rust`'s own primitives (`DatabaseManager::using_connection`, `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::event`, and `#[derive(Status)]`), `laravel-tenanted` is intentionally opinionated around **structural isolation by default**: every customer gets their own isolated database (SQLite-first, or Postgres schema/database) with **zero `tenant_id` columns** and **100% ordinary `laravel-rust` code**.
+
+> **Why not shared-table `tenant_id` / Row-Level Security?** Shared-table row-level tenancy is a different architectural model where every table, index, and query carries `tenant_id`. If you want row-level multi-tenancy, use a row-level pattern or package instead. `laravel-tenanted` exists for teams who believe structural isolation is the cleanest, safest default.
 
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
 - **Fail-closed by default** — `.with_tenancy()` enables fail-closed mode automatically (or call `.require_tenant()` on manual `TenantConfig`) so any accidental query outside a tenant scope errors immediately instead of leaking or mutating the wrong database.
@@ -137,14 +139,14 @@ cargo run -- tenant:list
 
 ## Choosing a Database Backend
 
-`laravel-tenanted` is completely storage-agnostic — swap backends by changing one URL template:
+SQLite is the sweet spot for structural isolation — database-per-tenant is essentially free (zero idle connection cost, instant creation, trivial per-tenant backups & GDPR erasure). For stateless clouds, pair with [`laravel-litebucket`](https://litebucket.dev). If you already run PostgreSQL or MySQL, `laravel-tenanted` supports structural isolation there too on a **single server**:
 
 | Backend | URL Template | Best For |
 |---|---|---|
 | **Local SQLite** *(default)* | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | Single-box VPS, Kamal, Fly.io volumes, local-first, edge devices |
-| **PostgreSQL** | `postgres://user:pass@host/tenant_{tenant}` | Laravel Cloud, managed Postgres clusters, stateless containers |
-| **MySQL** | `mysql://user:pass@host/tenant_{tenant}` | Managed MySQL / PlanetScale |
-| **LiteBucket (S3/R2 SQLite VFS)** | `laravel-litebucket` (`t.litebucket()`) | Ephemeral containers with SQLite-per-tenant + per-tenant HKDF encryption |
+| **LiteBucket (S3/R2 SQLite VFS)** | `laravel-litebucket` (`t.litebucket()`) | Stateless Laravel Cloud / Kubernetes containers with SQLite-per-tenant + per-tenant HKDF encryption |
+| **PostgreSQL (Schema-per-Tenant)** | `postgres://user:pass@host/myapp?options=-c%20search_path%3D%22tenant_{tenant}%22` | One Postgres server & one database (Laravel Cloud Postgres, RDS, Neon — no `CREATEDB` needed) |
+| **PostgreSQL / MySQL (Logical DB-per-Tenant)** | `postgres://user:pass@host/tenant_{tenant}` | One server, separate logical databases (`stancl/tenancy` model) for strict compliance isolation |
 
 ---
 

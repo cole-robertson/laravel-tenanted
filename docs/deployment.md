@@ -10,7 +10,7 @@
 |---|---|---|---|
 | **Single VPS / Hetzner / Kamal** | Local SQLite on NVMe + Litestream or LiteBucket Gear 1 WAL backup | `sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc` | Zero DB server ops, sub-millisecond reads, mount `/data` volume |
 | **Fly.io / Render / Railway** | Local SQLite on persistent volume | `sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc` | Single writer region or Fly Replay for multi-region |
-| **Laravel Cloud / Stateless Containers** | PostgreSQL (`default-features = false, features = ["postgres"]`) | `postgres://user:pass@host/tenant_{tenant}` | Horizontal scaling out of the box |
+| **Laravel Cloud / Managed Postgres (Schema-per-Tenant)** | PostgreSQL (`default-features = false, features = ["postgres"]`) | `postgres://user:pass@host/myapp?options=-c%20search_path%3D%22tenant_{tenant}%22` | One Postgres server & one DB; no `CREATEDB` needed (or `.../tenant_{tenant}` for logical DB-per-tenant on one server) |
 | **Laravel Cloud / Ephemeral Containers (SQLite)** | LiteBucket S3/R2 SQLite VFS | `laravel-litebucket` (`t.litebucket()`) | Zero local disk required + per-tenant HKDF AES-256-GCM encryption |
 
 ---
