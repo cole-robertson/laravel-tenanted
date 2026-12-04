@@ -147,10 +147,42 @@ let config = TenantConfig::new("sqlite://storage/tenants/{tenant}/main.sqlite3?m
     );
 ```
 
-### Lazy vs. Eager Migration Rollouts
+### Running Migrations Across Many Customer Databases
 
-- **Lazy (Automatic):** Whenever a tenant database is opened for the first time after a deploy, `TenantManager` checks for pending migrations and applies them once under an async lock before returning the connection.
-- **Eager (Deploy Step):** Run `cargo run -- tenant:migrate --all` during deployments (or `laravel_tenanted::migrate("acme").await?`) so all tenants are upgraded before receiving traffic.
+A common question with database-per-tenant is: *"What happens when I have 500 or 10,000 customer databases and ship a schema change?"* `laravel-tenanted` handles this at every scale with three complementary strategies:
+
+#### 1. Lazy on First Touch (Default — O(1) Deploys at Any Tenant Count)
+Whenever a tenant database is opened for the first time after a deploy, `TenantManager`:
+1. Acquires a **per-tenant async lock** (`lock_tenant(id)`), so even if 100 concurrent requests hit `acme` on cold start, only one runs the migration while the others wait cleanly.
+2. Reads that tenant's `migrations(id, migration, batch)` table and executes only pending migrations inside a transaction.
+3. Caches the tenant as migrated in memory so subsequent requests hit a lock-free fast path.
+
+Because dormant or churned customers aren't touched during deploy, **deploy time stays flat whether you have 10 tenants or 50,000**. On **LiteBucket (S3 / R2 / Laravel Cloud)**, lazy migrations are especially fast — you never download dormant tenant buckets on deploy, and conditional-PUT fencing prevents two cold pods from double-applying a migration.
+
+#### 2. Eager Rollout (`tenant:migrate --all`)
+Run `cargo run -- tenant:migrate --all` (or `laravel_tenanted::migrate_all().await?`) as a release step when you want every tenant upgraded immediately:
+- Uses `list_tenants()` (local SQLite directory scan, `s3_discover_tenants(...)` via `t.litebucket()`, or your custom `discover_tenants` hook).
+- Iterates through tenants while **respecting `TENANT_MAX_OPEN` (LRU eviction)** — migrating 5,000 SQLite databases stays bounded in RAM and file descriptors because idle pools are purged as the loop progresses.
+- **Idempotent on partial failure:** each tenant migration runs in its own transaction. If tenant #427 fails on a data constraint, #1–#426 stay migrated, #427 rolls back cleanly, and re-running `tenant:migrate --all` skips already-migrated tenants automatically.
+
+#### 3. Background Queue Fan-Out (10,000+ Tenants)
+For very large fleets where you want eager backfills without blocking a release hook, enqueue one lightweight job per tenant onto a dedicated `migrations` queue while letting **lazy-on-first-touch** upgrade any active customer who arrives first:
+
+```rust
+for tenant in laravel_tenanted::list_tenants()? {
+    MigrateTenantJob { tenant }.dispatch().on_queue("migrations").await?;
+}
+```
+
+#### Zero-Downtime Rolling Deploys (Expand & Contract)
+During rolling deploys (Laravel Cloud, Kubernetes, Fly.io), old and new pods overlap briefly while sharing the same tenant databases. Follow standard expand-and-contract ordering:
+1. **Deploy 1 (Expand):** Add nullable or defaulted columns / new tables. Both old and new pods run cleanly against the expanded schema.
+2. **Deploy 2 (Switch & Backfill):** Write/read the new column; backfill existing tenants with `laravel_tenanted::for_each(...)` or queued jobs.
+3. **Deploy 3 (Contract):** Drop the old column once all previous-version pods have drained.
+
+#### Multi-Process & Multi-Replica Safety
+- **Local SQLite:** `PRAGMA busy_timeout = 5000` + unique constraint on `migrations.migration` ensures concurrent processes serialize cleanly without `SQLITE_BUSY` errors.
+- **LiteBucket (S3 / R2):** `litebucket-vfs` fenced write leases + `If-None-Match: *` CAS prevent split-brain migrations across stateless pods.
 
 ---
 
