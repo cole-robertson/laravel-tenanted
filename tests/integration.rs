@@ -227,6 +227,7 @@ async fn http_middleware_subdomain_header_typed_errors_and_auto_create_false() {
                 )
                 .with_middleware(
                     ResolveTenantMiddleware::with_subdomain("rebulk.app")
+                        .with_header_fallback("x-tenant-id")
                         .ignore_subdomains(["www", "api"]),
                 ),
             );

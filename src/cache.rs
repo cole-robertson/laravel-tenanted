@@ -59,30 +59,18 @@ impl TenantCacheEpochs {
     pub(crate) fn format_key(&self, scope: &str, key: &str) -> String {
         let ep = self.key_epoch(scope);
         if scope == CENTRAL_SCOPE {
-            if ep == 0 {
-                format!("central:{key}")
-            } else {
-                format!("central:v{ep}:{key}")
-            }
-        } else if ep == 0 {
-            format!("tenant:{scope}:{key}")
+            format!("central:k:v{ep}:{key}")
         } else {
-            format!("tenant:{scope}:v{ep}:{key}")
+            format!("tenant:{scope}:k:v{ep}:{key}")
         }
     }
 
     pub(crate) fn format_lock_key(&self, scope: &str, name: &str) -> String {
         let ep = self.lock_epoch(scope);
         if scope == CENTRAL_SCOPE {
-            if ep == 0 {
-                format!("central:lock:{name}")
-            } else {
-                format!("central:lock:v{ep}:{name}")
-            }
-        } else if ep == 0 {
-            format!("tenant:{scope}:lock:{name}")
+            format!("central:l:v{ep}:{name}")
         } else {
-            format!("tenant:{scope}:lock:v{ep}:{name}")
+            format!("tenant:{scope}:l:v{ep}:{name}")
         }
     }
 
@@ -371,7 +359,8 @@ impl TenantedCache {
     /// Wrap `repo` scoped to the currently active tenant (errors with [`TenantedError::NoTenant`]
     /// if no tenant is active).
     pub fn for_current(repo: Repository, context_key: &str) -> laravel::Result<Self> {
-        let tenant = active_tenant(context_key).ok_or(TenantedError::NoTenant)?;
+        let raw = active_tenant(context_key).ok_or(TenantedError::NoTenant)?;
+        let tenant = sanitize_tenant_id(&raw)?;
         Ok(Self {
             repo,
             tenant,
@@ -384,7 +373,8 @@ impl TenantedCache {
         context_key: &str,
         epochs: Arc<TenantCacheEpochs>,
     ) -> laravel::Result<Self> {
-        let tenant = active_tenant(context_key).ok_or(TenantedError::NoTenant)?;
+        let raw = active_tenant(context_key).ok_or(TenantedError::NoTenant)?;
+        let tenant = sanitize_tenant_id(&raw)?;
         Ok(Self {
             repo,
             tenant,
@@ -396,7 +386,7 @@ impl TenantedCache {
         if let Some(ref epochs) = self.epochs {
             epochs.format_key(&self.tenant, key)
         } else {
-            format!("tenant:{}:{key}", self.tenant)
+            format!("tenant:{}:k:v0:{key}", self.tenant)
         }
     }
 

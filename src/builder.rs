@@ -67,33 +67,38 @@ impl TenancyBuilder {
     /// Start with env-driven defaults (`TenantConfig::from_env()`).
     pub fn from_env() -> Self {
         let config = TenantConfig::from_env();
-        // `TENANT_HEADER` unset -> default `"x-tenant-id"`; explicitly empty `""` -> disabled.
-        let header = match std::env::var("TENANT_HEADER") {
-            Ok(val) => {
-                let trimmed = val.trim().to_ascii_lowercase();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                }
+        // `TENANT_HEADER` explicitly set -> use it (empty `""` disables header resolution).
+        // When `TENANT_BASE_DOMAIN` (or `APP_URL`) provides subdomain resolution, default to
+        // subdomain-only (`header_name = None`) unless `TENANT_HEADER` is explicitly opted in,
+        // preventing untrusted `X-Tenant-ID` spoofing on apex or ignored subdomains.
+        let explicit_header = std::env::var("TENANT_HEADER").ok().map(|val| {
+            let trimmed = val.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
             }
-            Err(_) => Some("x-tenant-id".into()),
-        };
+        });
         let base_domain = std::env::var("TENANT_BASE_DOMAIN")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(infer_base_domain_from_app_url);
 
-        let mut mw = match base_domain {
-            Some(domain) => ResolveTenantMiddleware::with_subdomain(domain)
-                .ignore_subdomains(["www", "api", "admin"])
-                .optional(),
-            None => match &header {
-                Some(h) => ResolveTenantMiddleware::with_header(h.clone()).optional(),
+        let mw = match base_domain {
+            Some(domain) => {
+                let mut m = ResolveTenantMiddleware::with_subdomain(domain)
+                    .ignore_subdomains(["www", "api", "admin"])
+                    .optional();
+                if let Some(opt_h) = explicit_header {
+                    m.header_name = opt_h;
+                }
+                m
+            }
+            None => match explicit_header.unwrap_or_else(|| Some("x-tenant-id".into())) {
+                Some(h) => ResolveTenantMiddleware::with_header(h).optional(),
                 None => ResolveTenantMiddleware::default().subdomain_only().optional(),
             },
         };
-        mw.header_name = header;
 
         Self {
             config,
@@ -149,14 +154,23 @@ impl TenancyBuilder {
         self
     }
 
-    /// Resolve tenants from `<tenant>.<base_domain>` (with `X-Tenant-ID` header fallback, ignoring
-    /// `www`/`api`/`admin`, and automatic `TrustHosts` allowlisting).
+    /// Resolve tenants strictly from `<tenant>.<base_domain>` (ignoring `www`/`api`/`admin`,
+    /// with automatic `TrustHosts` allowlisting and no `X-Tenant-ID` header fallback by default).
     pub fn subdomain(&mut self, base_domain: impl Into<String>) -> &mut Self {
         self.middleware = Some(
             ResolveTenantMiddleware::with_subdomain(base_domain)
                 .ignore_subdomains(["www", "api", "admin"])
                 .optional(),
         );
+        self
+    }
+
+    /// Explicitly opt in to an HTTP header fallback (e.g. `"x-tenant-id"`) alongside subdomain
+    /// resolution (e.g. for local dev or trusted internal API gateways).
+    pub fn with_header_fallback(&mut self, header_name: impl Into<String>) -> &mut Self {
+        if let Some(mw) = self.middleware.take() {
+            self.middleware = Some(mw.with_header_fallback(header_name));
+        }
         self
     }
 

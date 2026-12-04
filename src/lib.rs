@@ -231,19 +231,21 @@ pub async fn table(name: impl Into<String>) -> laravel::Result<Builder> {
 /// Fails closed with [`TenantedError::NoTenant`] if no tenant is active.
 pub fn cache() -> laravel::Result<TenantedCache> {
     let repo = laravel::cache::manager().default_store()?;
-    let key = global_manager()
-        .map(|m| m.config.context_key.clone())
-        .unwrap_or_else(|| "tenant".into());
-    TenantedCache::for_current(repo, &key)
+    if let Some(mgr) = global_manager() {
+        TenantedCache::for_current_with_epochs(repo, &mgr.config.context_key, mgr.cache_epochs())
+    } else {
+        TenantedCache::for_current(repo, "tenant")
+    }
 }
 
 /// Return a tenant-scoped cache wrapper around a named `laravel::cache` store (e.g. `"redis"`).
 pub fn cache_store(store_name: &str) -> laravel::Result<TenantedCache> {
     let repo = laravel::cache::store(store_name)?;
-    let key = global_manager()
-        .map(|m| m.config.context_key.clone())
-        .unwrap_or_else(|| "tenant".into());
-    TenantedCache::for_current(repo, &key)
+    if let Some(mgr) = global_manager() {
+        TenantedCache::for_current_with_epochs(repo, &mgr.config.context_key, mgr.cache_epochs())
+    } else {
+        TenantedCache::for_current(repo, "tenant")
+    }
 }
 
 /// Return a tenant-scoped storage wrapper around the application's default `laravel::storage::Disk`

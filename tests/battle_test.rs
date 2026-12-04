@@ -611,9 +611,41 @@ async fn duplicate_header_smuggling_rejected_and_cache_flush_preserves_active_lo
     let tmp = TempTenants::new();
     let app = build_battle_app(&tmp, 4, true);
 
-    // 1. Duplicate X-Tenant-ID headers, non-ASCII header values, and duplicate Host headers must
-    //    all be rejected with `InvalidTenantId` (400 Bad Request), while HTTP/2 `:authority` works!
-    let mw = ResolveTenantMiddleware::with_subdomain("battle.test").optional();
+    // 1a. Subdomain middleware is subdomain-only by default — X-Tenant-ID header on apex/ignored
+    //     hosts is NOT accepted unless `.with_header_fallback(...)` is opted in.
+    let mw_sub = ResolveTenantMiddleware::with_subdomain("battle.test").optional();
+    let spoof_apex = laravel::http::Request::from_http(
+        laravel::axum::http::Request::builder()
+            .uri("/whoami")
+            .header("host", "battle.test")
+            .header("x-tenant-id", "victim")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap(),
+    );
+    assert_eq!(
+        mw_sub.resolve_request(&spoof_apex).unwrap(),
+        None,
+        "subdomain middleware must ignore spoofed X-Tenant-ID on apex by default"
+    );
+
+    // 1b. Host header vs URI :authority mismatch must be rejected (host-smuggling defense).
+    let mismatch_req = laravel::http::Request::from_http(
+        laravel::axum::http::Request::builder()
+            .uri("https://acme.battle.test/whoami")
+            .header("host", "globex.battle.test")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap(),
+    );
+    assert!(
+        mw_sub.resolve_request(&mismatch_req).is_err(),
+        "Host vs URI :authority mismatch must be rejected"
+    );
+
+    // 1c. Duplicate X-Tenant-ID headers must be rejected when header fallback is enabled,
+    //     while HTTP/2 `:authority` resolves subdomain cleanly!
+    let mw = ResolveTenantMiddleware::with_subdomain("battle.test")
+        .with_header_fallback("x-tenant-id")
+        .optional();
     let mut dup_req = laravel::http::Request::from_http(
         laravel::axum::http::Request::builder()
             .uri("/whoami")
@@ -890,4 +922,107 @@ async fn session_org_switcher_routes_web_requests_to_selected_org() {
         .assert_ok()
         .assert_json_path("org", "globex")
         .assert_json_path("labels", serde_json::json!(["GLOBEX-DASH"]));
+}
+
+#[tokio::test]
+async fn security_regressions_delete_drain_cache_namespaces_and_storage_dir_guard() {
+    let tmp = TempTenants::new();
+    let app = build_battle_app(&tmp, 4, true);
+
+    app.scope(async || {
+        laravel_tenanted::create("alpha").await.unwrap();
+        let mgr = laravel_tenanted::manager().await.unwrap();
+
+        // 1. Cache keys named `v1:foo` or `lock:billing` must NEVER collide with flushed keys or locks!
+        laravel_tenanted::using_tenant("alpha", async {
+            laravel::cache::put("v1:foo", "epoch0-v1-key", 60.seconds()).await?;
+            laravel::cache::put("lock:billing", "cache-key-named-lock", 60.seconds()).await?;
+
+            let lock = laravel::cache::lock("billing", 60.seconds())?;
+            assert!(
+                lock.acquire().await?,
+                "cache key named `lock:billing` must not collide with atomic lock `billing`"
+            );
+
+            laravel::cache::flush().await?;
+            assert_eq!(
+                laravel::cache::get::<String>("foo").await?,
+                None,
+                "post-flush key `foo` must not collide with pre-flush `v1:foo`"
+            );
+            let _ = lock.release().await;
+
+            // 2. delete_directory("") and delete_directory("/") must fail closed instead of wiping root.
+            let disk = laravel_tenanted::storage_disk("local")?;
+            disk.put("keep/secret.txt", b"do-not-wipe").await?;
+            assert!(
+                disk.delete_directory("").await.is_err(),
+                "delete_directory(\"\") must be rejected"
+            );
+            assert!(
+                disk.delete_directory("/").await.is_err(),
+                "delete_directory(\"/\") must be rejected"
+            );
+            assert!(
+                disk.exists("keep/secret.txt").await?,
+                "rejected delete_directory must leave tenant files untouched"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 3. In-flight tenant cannot be evicted mid-request, and `delete()` drains in-flight work
+        //    safely before removing the database while blocking new entrants.
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered_c = std::sync::Arc::clone(&entered);
+        let release_c = std::sync::Arc::clone(&release);
+        let mgr_run = std::sync::Arc::clone(&mgr);
+
+        let holder = laravel::task::spawn(async move {
+            mgr_run
+                .run("alpha", async move {
+                    entered_c.notify_one();
+                    release_c.notified().await;
+                    // Query still succeeds cleanly before delete completes!
+                    let n = BattleItem::query().count().await?;
+                    Ok::<_, laravel::Error>(n)
+                })
+                .await
+        });
+
+        entered.notified().await;
+
+        // `evict()` while in-flight must return TenantBusy.
+        let evict_err = mgr.evict("alpha").unwrap_err();
+        assert!(
+            matches!(
+                evict_err.downcast_ref::<laravel_tenanted::TenantedError>(),
+                Some(laravel_tenanted::TenantedError::TenantBusy { .. })
+            ),
+            "evict() while in-flight must return TenantBusy, got: {evict_err}"
+        );
+
+        // Start `delete("alpha")` while holder is still in-flight; release holder shortly after.
+        let mgr_del = std::sync::Arc::clone(&mgr);
+        let deleter = laravel::task::spawn(async move { mgr_del.delete("alpha").await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // While deleting, new entrants must be rejected immediately with TenantBusy!
+        let entrant_err = mgr.run("alpha", async { Ok(()) }).await.unwrap_err();
+        assert!(
+            matches!(
+                entrant_err.downcast_ref::<laravel_tenanted::TenantedError>(),
+                Some(laravel_tenanted::TenantedError::TenantBusy { .. })
+            ),
+            "new entrant during delete drain must be rejected, got: {entrant_err}"
+        );
+
+        release.notify_one();
+        assert_eq!(holder.await.unwrap().unwrap(), 0);
+        deleter.await.unwrap().unwrap();
+        assert!(!mgr.exists("alpha").unwrap());
+    })
+    .await;
 }

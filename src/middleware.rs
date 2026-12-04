@@ -47,12 +47,24 @@ impl Default for ResolveTenantMiddleware {
 }
 
 impl ResolveTenantMiddleware {
-    /// Resolve tenant from `<tenant>.<base_domain>` subdomain (with `X-Tenant-ID` header fallback).
+    /// Resolve tenant strictly from `<tenant>.<base_domain>` subdomain (fail-closed against
+    /// `X-Tenant-ID` header spoofing on apex or ignored subdomains).
+    ///
+    /// Call [`.with_header_fallback("x-tenant-id")`](Self::with_header_fallback) if you
+    /// explicitly want a header fallback on non-subdomain hosts (e.g. local dev or trusted API gateways).
     pub fn with_subdomain(base_domain: impl Into<String>) -> Self {
         Self {
+            header_name: None,
             base_domain: Some(base_domain.into().to_ascii_lowercase()),
             ..Self::default()
         }
+    }
+
+    /// Opt in to an HTTP header fallback (e.g. `"x-tenant-id"`) when subdomain resolution does not
+    /// match (e.g. on apex/local hosts). Subdomain still takes precedence when matched.
+    pub fn with_header_fallback(mut self, header_name: impl Into<String>) -> Self {
+        self.header_name = Some(header_name.into().to_ascii_lowercase());
+        self
     }
 
     /// Resolve tenant exclusively from a specific HTTP header (e.g. `"x-workspace-id"`).
@@ -159,10 +171,21 @@ impl ResolveTenantMiddleware {
             return Ok(custom(request).filter(|s| !s.trim().is_empty()));
         }
 
-        // Extract `Host` safely (reject duplicate or non-UTF-8 `Host` headers; fall back to
-        // HTTP/2 `:authority` on the request URI when no `Host` header is present).
+        // Extract `Host` safely (reject duplicate or non-UTF-8 `Host` headers; reject
+        // Host/URI-authority mismatches to block host-smuggling attacks; fall back to HTTP/2
+        // `:authority` on the request URI when no `Host` header is present).
         let host_header = extract_single_header(request, "host")?;
         let uri_authority = request.uri().authority().map(|a| a.as_str());
+        if let (Some(h), Some(a)) = (host_header, uri_authority) {
+            let h_norm = h.trim().trim_end_matches('.');
+            let a_norm = a.trim().trim_end_matches('.');
+            if !h_norm.eq_ignore_ascii_case(a_norm) {
+                return Err(TenantedError::InvalidTenantId {
+                    raw: h.to_owned(),
+                    reason: "Host header does not match request URI authority".into(),
+                });
+            }
+        }
         let host = host_header.or(uri_authority);
 
         // Extract tenant header safely (reject duplicate header smuggling & non-UTF-8 values).

@@ -111,6 +111,7 @@ struct PoolState {
     lru: VecDeque<String>,
     migrated: HashSet<String>,
     in_flight: HashMap<String, usize>,
+    deleting: HashSet<String>,
     evictions: u64,
 }
 
@@ -190,6 +191,19 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// RAII guard that removes `tenant` from `PoolState::deleting` on drop (even on error or panic).
+struct DeletingGuard<'a> {
+    manager: &'a TenantManager,
+    tenant: String,
+}
+
+impl Drop for DeletingGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.deleting.remove(&self.tenant);
+    }
+}
+
 /// Storage-agnostic database-per-tenant manager built directly on `laravel::db::DatabaseManager`.
 ///
 /// Inject directly into controllers, jobs, listeners, and Artisan commands as `Inject<TenantManager>`
@@ -199,6 +213,7 @@ pub struct TenantManager {
     pub config: TenantConfig,
     landlord_connection: String,
     state: Mutex<PoolState>,
+    in_flight_notify: tokio::sync::Notify,
     tenant_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     cache_epochs: Arc<TenantCacheEpochs>,
 }
@@ -230,8 +245,10 @@ impl TenantManager {
                 lru: VecDeque::new(),
                 migrated: HashSet::new(),
                 in_flight: HashMap::new(),
+                deleting: HashSet::new(),
                 evictions: 0,
             }),
+            in_flight_notify: tokio::sync::Notify::new(),
             tenant_locks: Mutex::new(HashMap::new()),
             cache_epochs,
         };
@@ -240,6 +257,10 @@ impl TenantManager {
             mgr.arm_fail_closed();
         }
         mgr
+    }
+
+    pub(crate) fn cache_epochs(&self) -> Arc<TenantCacheEpochs> {
+        Arc::clone(&self.cache_epochs)
     }
 
     async fn lock_tenant(&self, clean: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -257,15 +278,22 @@ impl TenantManager {
     }
 
     fn unpin_and_purge_excess(&self, clean: &str) -> Vec<String> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.unpin(clean);
-        let evicted = st.pop_idle_evictions(self.config.max_open_tenants);
-        // Linearize `purge` + `remove_connection` with `state` so a concurrent re-open of
-        // `old_tid` can never add a fresh connection before this eviction removes it!
-        for old_tid in &evicted {
-            let old_name = format!("{}{}", self.config.connection_prefix, old_tid);
-            self.db.purge(&old_name);
-            self.db.remove_connection(&old_name);
+        let (evicted, now_idle) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.unpin(clean);
+            let now_idle = st.in_flight.get(clean).copied().unwrap_or(0) == 0;
+            let evicted = st.pop_idle_evictions(self.config.max_open_tenants);
+            // Linearize `purge` + `remove_connection` with `state` so a concurrent re-open of
+            // `old_tid` can never add a fresh connection before this eviction removes it!
+            for old_tid in &evicted {
+                let old_name = format!("{}{}", self.config.connection_prefix, old_tid);
+                self.db.purge(&old_name);
+                self.db.remove_connection(&old_name);
+            }
+            (evicted, now_idle)
+        };
+        if now_idle {
+            self.in_flight_notify.notify_waiters();
         }
         evicted
     }
@@ -382,7 +410,13 @@ impl TenantManager {
 
         // Lock-free async fast path: tenant is already open and migrated.
         let fast_hit = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.deleting.contains(clean) {
+                return Err(TenantedError::TenantBusy {
+                    tenant: clean.to_owned(),
+                }
+                .into());
+            }
             let open = st.lru.iter().any(|t| t == clean);
             let migrated_ok = self.config.migrations.is_empty() || st.migrated.contains(clean);
             if open && migrated_ok {
@@ -405,6 +439,18 @@ impl TenantManager {
         // Slow path: serialize cold-open / migration per tenant so concurrent requests never race
         // on `add_connection` or duplicate migrations.
         let _tlock = self.lock_tenant(clean).await;
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deleting
+            .contains(clean)
+        {
+            return Err(TenantedError::TenantBusy {
+                tenant: clean.to_owned(),
+            }
+            .into());
+        }
         if !self.config.auto_create && !self.exists(clean)? {
             return Err(TenantedError::TenantNotFound {
                 tenant: clean.to_owned(),
@@ -764,10 +810,16 @@ impl TenantManager {
     }
 
     /// Evict and close one tenant's connection pool cleanly.
+    ///
+    /// Fails with [`TenantedError::TenantBusy`] (`409`) if requests are currently executing inside
+    /// this tenant's scope, preventing mid-request connection/data races.
     pub fn evict(&self, tenant_id: &str) -> laravel::Result<()> {
         let clean = sanitize_tenant_id(tenant_id)?;
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_flight.get(&clean).copied().unwrap_or(0) > 0 {
+            return Err(TenantedError::TenantBusy { tenant: clean }.into());
+        }
         st.lru.retain(|t| t != &clean);
         self.db.purge(&conn_name);
         self.db.remove_connection(&conn_name);
@@ -779,13 +831,49 @@ impl TenantManager {
     /// database file + `-wal`/`-shm` sidecars).
     ///
     /// Serialized per tenant so concurrent duplicate deletes return exactly one `Ok` and
-    /// [`TenantedError::TenantNotFound`] (`404`) for all losers.
+    /// [`TenantedError::TenantNotFound`] (`404`) for all losers. Blocks new entries while draining
+    /// any active in-flight requests (returning [`TenantedError::TenantBusy`] if still busy after
+    /// the drain window) so an in-flight request can never bleed into a recreated tenant of the
+    /// same slug.
     pub async fn delete(&self, tenant_id: &str) -> laravel::Result<()> {
         let clean = sanitize_tenant_id(tenant_id)?;
         let _tlock = self.lock_tenant(&clean).await;
 
         if !self.exists(&clean)? {
             return Err(TenantedError::TenantNotFound { tenant: clean }.into());
+        }
+
+        // Fence out new entrants immediately and wait for any active in-flight requests on this
+        // tenant to drain before purging pools, wiping storage, or deleting the database.
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.deleting.insert(clean.clone());
+        }
+        let _deleting_guard = DeletingGuard {
+            manager: self,
+            tenant: clean.clone(),
+        };
+
+        let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let notified = self.in_flight_notify.notified();
+            let active = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .get(&clean)
+                .copied()
+                .unwrap_or(0);
+            if active == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(drain_deadline, notified)
+                .await
+                .is_err()
+            {
+                return Err(TenantedError::TenantBusy { tenant: clean }.into());
+            }
         }
 
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
@@ -798,8 +886,17 @@ impl TenantManager {
         }
 
         // Immediately invalidate all cached keys & locks for this tenant so recreating the same
-        // slug later can never resurrect stale data from the deleted tenant.
-        let _ = self.cache_epochs.bump_all(&clean);
+        // slug later can never resurrect stale data from the deleted tenant, and eagerly forget
+        // tracked physical keys on the backing cache store (important for shared Redis/DB caches).
+        let stale_keys = self.cache_epochs.bump_all(&clean);
+        if !stale_keys.is_empty()
+            && Context::current().is_some()
+            && let Ok(repo) = laravel::cache::manager().default_store()
+        {
+            for full_key in stale_keys {
+                let _ = repo.forget(&full_key).await;
+            }
+        }
 
         // Clean up tenant directories on any storage disks opted into automatic cleanup.
         if Context::current().is_some() && !self.config.cleanup_storage_disks.is_empty() {
@@ -854,12 +951,23 @@ impl TenantManager {
         Ok(())
     }
 
-    /// Evict and close all currently open tenant connection pools (useful on graceful shutdown).
+    /// Evict and close all currently idle tenant connection pools (useful on graceful shutdown).
+    /// Active in-flight tenants are preserved so running queries are never interrupted.
     pub fn evict_all(&self) -> usize {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let all: Vec<String> = st.lru.drain(..).collect();
-        let n = all.len();
+        let mut kept = VecDeque::new();
+        let mut evicted = Vec::new();
         for tid in all {
+            if st.in_flight.get(&tid).copied().unwrap_or(0) > 0 {
+                kept.push_back(tid);
+            } else {
+                evicted.push(tid);
+            }
+        }
+        st.lru = kept;
+        let n = evicted.len();
+        for tid in evicted {
             let conn_name = format!("{}{}", self.config.connection_prefix, tid);
             self.db.purge(&conn_name);
             self.db.remove_connection(&conn_name);

@@ -35,6 +35,11 @@ pub enum TenantedError {
     #[status(409)]
     TenantAlreadyExists { tenant: String },
 
+    /// A destructive lifecycle operation (e.g. `delete` or `evict`) was attempted while requests
+    /// are still executing inside this tenant's scope.
+    #[status(409)]
+    TenantBusy { tenant: String },
+
     /// `TenantManager` was not registered in the container or global fallback.
     #[status(500)]
     NotConfigured,
@@ -82,6 +87,9 @@ impl fmt::Display for TenantedError {
             }
             Self::TenantAlreadyExists { tenant } => {
                 write!(f, "tenant `{tenant}` already exists")
+            }
+            Self::TenantBusy { tenant } => {
+                write!(f, "tenant `{tenant}` has active in-flight operations")
             }
             Self::NotConfigured => write!(
                 f,

@@ -135,12 +135,12 @@ impl ServiceProvider for TenantedServiceProvider {
             if self.trust_subdomain_hosts
                 && let Some(ref base) = mw.base_domain
             {
-                let mut hosts = vec![
-                    base.clone(),
-                    format!("*.{base}"),
-                    "localhost".into(),
-                    "127.0.0.1".into(),
-                ];
+                let mut hosts = vec![base.clone(), format!("*.{base}")];
+                let env_name = app.config().app.env.as_str();
+                if !matches!(env_name, "production" | "prod") {
+                    hosts.push("localhost".into());
+                    hosts.push("127.0.0.1".into());
+                }
                 if let Some(app_host) = extract_url_host(&app.config().app.url)
                     && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&app_host))
                 {

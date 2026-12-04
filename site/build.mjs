@@ -13,7 +13,7 @@ const root = join(here, '..');
 const dist = join(here, 'dist');
 
 const SITE = 'https://tenanted.dev';
-const VERSION = '0.1.5';
+const VERSION = '0.2.1';
 const LINKS = {
   demo: 'https://demo.tenanted.dev/login',
   github: 'https://github.com/cole-robertson/laravel-tenanted',
@@ -25,6 +25,7 @@ const LINKS = {
 // Guide order matches docs/README.md
 const GUIDES = [
   { slug: 'getting-started', nav: 'Getting Started' },
+  { slug: 'configuration', nav: 'Configuration & Recipes' },
   { slug: 'resolution-and-routing', nav: 'Resolution & Routing' },
   { slug: 'models-migrations-and-central', nav: 'Models & Migrations' },
   { slug: 'queues-cache-and-events', nav: 'Queues, Cache & Events' },
@@ -151,6 +152,7 @@ ${THEME_BOOT}
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="/assets/site.css?v=${BUILD_ID}">
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation Index">
 <script src="/assets/site.js?v=${BUILD_ID}" defer></script>
 </head>`;
 }
@@ -221,6 +223,8 @@ function footer() {
       <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
       <li><a href="${LINKS.github}/blob/main/CHANGELOG.md" rel="noopener">Changelog</a></li>
       <li><a href="${LINKS.demo}" rel="noopener">Live demo</a></li>
+      <li><a href="/llms.txt">llms.txt</a></li>
+      <li><a href="/llms-full.txt">llms-full.txt</a></li>
     </ul></div>
   </div>
   <div class="footer-base"><span>laravel-tenanted v${VERSION}</span><span>Not an official Laravel project.</span></div>
@@ -288,7 +292,7 @@ const SNIP_MODEL = pick('async fn show_invoice');
 const SNIP_CENTRAL = pick('connection = "central"');
 
 function landing() {
-  const desc = "Database-per-tenant multi-tenancy for Laravel for Rust. Rails' activerecord-tenanted ergonomics with vanilla laravel-rust models, fail-closed safety, and zero tenant_id columns.";
+  const desc = 'Structural multi-tenancy by default for Laravel for Rust — every customer gets an isolated database, with vanilla laravel-rust models and fail-closed safety.';
   const tabs = [
     { id: 'one-line', label: '.with_tenancy()', file: 'src/main.rs', code: SNIP_MAIN },
     { id: 'using', label: '.with_tenancy_using(…)', file: 'src/main.rs', code: SNIP_USING },
@@ -317,7 +321,7 @@ ${topbar({ active: 'home' })}
     <div class="wrap">
       <a class="eyebrow" href="${LINKS.crates}" rel="noopener"><span class="dot"></span>laravel-tenanted ${VERSION} on crates.io</a>
       <h1>Database-per-tenant<br class="br-lg"> for Laravel for Rust.</h1>
-      <p class="sub">Rails' <code>activerecord-tenanted</code> ergonomics with vanilla <code>laravel-rust</code> models, fail-closed safety, and zero <code>tenant_id</code> columns.</p>
+      <p class="sub">Structural multi-tenancy by default — every customer gets an isolated database, with vanilla <code>laravel-rust</code> models and fail-closed safety.</p>
       <div class="cta">
         <a class="btn primary" href="${LINKS.demo}" rel="noopener">Try Live Demo ${ICON.arrow}</a>
         <a class="btn" href="/docs/getting-started/">Read the Docs</a>
@@ -372,10 +376,10 @@ ${topbar({ active: 'home' })}
         </article>
         <article class="card">
           <div class="card-num">04</div>
-          <h3>Storage-agnostic</h3>
-          <p>Swap one URL template to move between local SQLite, PostgreSQL, MySQL, or LiteBucket (SQLite on S3/R2 with per-tenant encryption).</p>
-          <div class="backends"><span>SQLite</span><span>Postgres</span><span>MySQL</span><span>LiteBucket</span></div>
-          <a class="textlink" href="/docs/deployment/">Deployment guide ${ICON.arrow}</a>
+          <h3>SQLite-first, cloud-ready</h3>
+          <p>An idle SQLite tenant costs <strong>0 RAM and 0 connections</strong>, provisions in ~1 ms, and deletes in one file. Run locally on disk, pair with <a href="https://litebucket.dev" rel="noopener">LiteBucket</a> for stateless S3/R2 containers with per-tenant encryption, or use Postgres schemas on one DB.</p>
+          <div class="backends"><span>SQLite</span><span>LiteBucket R2/S3</span><span>Postgres schemas</span><span>MySQL</span></div>
+          <a class="textlink" href="/docs/getting-started/#why-sqlite-makes-database-per-tenant-practical">Why SQLite? ${ICON.arrow}</a>
         </article>
       </div>
     </div>
@@ -429,6 +433,32 @@ ${topbar({ active: 'home' })}
       ${codeBlock(SNIP_CENTRAL, 'rust', 'src/models.rs')}
     </div>
   </section>
+
+  <section class="section thesis" id="thesis">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">Thesis &amp; inspiration</div>
+        <h2>Structural isolation by default.</h2>
+      </div>
+      <div class="thesis-grid">
+        <article class="thesis-col">
+          <h3>Separate databases, not <code>WHERE tenant_id = ?</code></h3>
+          <p>Shared-table multi-tenancy puts every customer in the same tables and relies on global scopes, composite indexes and code review to prevent leaks. <code>laravel-tenanted</code> takes the opposite stance: isolate customer data structurally so a forgotten filter can never cross tenant boundaries.</p>
+          <p class="thesis-note">Want shared-table row-level scoping or Postgres RLS? That is a different model and belongs in a separate package.</p>
+        </article>
+        <article class="thesis-col">
+          <h3>Why SQLite changes the math</h3>
+          <p>Database-per-tenant used to mean burning server connection limits and paying for idle clusters. With SQLite, an inactive tenant costs <strong>0 RAM and 0 connections</strong>, provisions in ~1 ms, runs reads in-process with zero noisy neighbors, and backs up or deletes as a single file.</p>
+          <p class="thesis-note">Deploying on stateless containers? Pair with <a href="https://litebucket.dev" rel="noopener">laravel-litebucket</a> to store every tenant SQLite database directly on S3, Cloudflare R2, or Laravel Cloud Object Storage.</p>
+        </article>
+        <article class="thesis-col">
+          <h3>Inspired by <code>activerecord-tenanted</code></h3>
+          <p>Built in the spirit of Basecamp's <a href="https://github.com/basecamp/activerecord-tenanted" rel="noopener">activerecord-tenanted</a> (<em>"Everybody Gets a Database"</em>) — proving that structural isolation can feel effortless when the framework handles routing, fail-closed guards, migrations, cache, queues and files natively.</p>
+          <p class="thesis-note">Designed from the ground up for <code>laravel-rust</code>'s async Tokio runtime using <code>DatabaseManager::using_connection</code> and <code>laravel::context</code>.</p>
+        </article>
+      </div>
+    </div>
+  </section>
 </main>
 ${footer()}
 ${searchDialog()}
@@ -448,7 +478,7 @@ ${topbar({ active: 'docs', docs: true })}
   <main class="doc" id="content">
     <div class="doc-eyebrow">Documentation</div>
     <h1>laravel-tenanted guides</h1>
-    <p class="lede">Six guides, from the one-line setup to production deployment.</p>
+    <p class="lede">Seven guides, from the one-line setup and configuration reference to production deployment. Coding agents can also install the skill via <code>npx skills@latest add cole-robertson/laravel-tenanted --skill laravel-tenanted</code> or read <a href="/llms.txt"><code>llms.txt</code></a>.</p>
     <div class="guide-grid">${cards}</div>
   </main>
 </div>
@@ -487,6 +517,12 @@ cpSync(join(here, 'src', 'site.js'), join(dist, 'assets', 'site.js'));
 cpSync(join(here, 'src', 'favicon.svg'), join(dist, 'favicon.svg'));
 out('_headers', `/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n`);
 out('robots.txt', `User-agent: *\nAllow: /\nSitemap: ${SITE}/sitemap.xml\n`);
+out('llms.txt', readFileSync(join(root, 'docs', 'llms.txt'), 'utf8'));
+const llmsFull = [
+  readFileSync(join(root, 'docs', 'llms.txt'), 'utf8'),
+  ...GUIDES.map((g) => `\n\n---\n\n${readFileSync(join(root, 'docs', `${g.slug}.md`), 'utf8').trim()}`),
+].join('\n');
+out('llms-full.txt', `${llmsFull}\n`);
 const urls = ['/', '/docs/', ...guides.map((g) => `/docs/${g.slug}/`)];
 out('sitemap.xml', `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.map((u) => `  <url><loc>${SITE}${u}</loc></url>`).join('\n')}\n</urlset>\n`);
 

@@ -235,8 +235,11 @@ impl TenantedStorage {
     }
 
     /// Delete a subdirectory inside the tenant's prefix.
+    ///
+    /// Rejects empty / root paths (use [`Self::delete_tenant_root`] to explicitly wipe the entire
+    /// tenant directory).
     pub async fn delete_directory(&self, dir: &str) -> laravel::Result<()> {
-        let full = self.resolve_dir(dir)?;
+        let full = self.resolve_path(dir)?;
         self.disk.delete_directory(&full).await
     }
 
