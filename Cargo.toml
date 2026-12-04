@@ -6,12 +6,12 @@ rust-version = "1.99"
 license = "MIT"
 readme = "README.md"
 description = "Storage-agnostic database-per-tenant package for laravel-rust (ActiveRecord::Tenanted equivalent) — works with plain SQLite, Postgres, MySQL, or LiteVault"
-homepage = "https://github.com/cole-robertson/laravel-tenanted"
+homepage = "https://tenanted.dev"
 repository = "https://github.com/cole-robertson/laravel-tenanted"
 documentation = "https://docs.rs/laravel-tenanted"
 keywords = ["laravel", "multitenancy", "tenancy", "sqlite", "database"]
 categories = ["database", "web-programming"]
-exclude = [".github", "rust-toolchain.toml", "examples/deployable-saas"]
+exclude = [".github", "rust-toolchain.toml", "examples/deployable-saas", "site"]
 
 [package.metadata.docs.rs]
 features = ["sqlite"]

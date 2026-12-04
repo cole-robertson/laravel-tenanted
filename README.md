@@ -7,6 +7,10 @@
 
 **Database-per-tenant multi-tenancy for [Laravel for Rust (`laravel-rust`)](https://github.com/laravel/rust-framework).**
 
+**[Docs (`tenanted.dev`)](https://tenanted.dev)** · **[Live Org Switcher Demo (`demo.tenanted.dev`)](https://demo.tenanted.dev/login)** · **[crates.io](https://crates.io/crates/laravel-tenanted)** · **[docs.rs](https://docs.rs/laravel-tenanted)**
+
+> **Try it live on Laravel Cloud:** Open [**demo.tenanted.dev**](https://demo.tenanted.dev/login) and click **Cole Admin** (Super Admin), **Alice Mercer**, or **Bob Vance** to switch between isolated per-tenant SQLite databases (`storage/tenants/{slug}/main.sqlite3`) and provision new organizations on the fly.
+
 Inspired by Rails' `activerecord-tenanted` and built natively on `laravel-rust`'s own primitives (`DatabaseManager::using_connection`, `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::event`, and `#[derive(Status)]`), `laravel-tenanted` gives every customer their own isolated database while letting you write **100% ordinary `laravel-rust` code**.
 
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
