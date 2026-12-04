@@ -604,7 +604,7 @@ impl TenantManager {
                         cc = cc.initialize(sql);
                     }
                 } else if url.starts_with("sqlite:") {
-                    if url.contains("vfs=litevault") || url.contains("vfs=s3ltx") {
+                    if url.contains("vfs=litebucket") || url.contains("vfs=s3ltx") {
                         cc = cc
                             .initialize("PRAGMA busy_timeout = 15000")
                             .initialize("PRAGMA foreign_keys = ON");
@@ -643,7 +643,7 @@ impl TenantManager {
                                 cc = cc.initialize(sql);
                             }
                         } else if url.starts_with("sqlite:") {
-                            if url.contains("vfs=litevault") || url.contains("vfs=s3ltx") {
+                            if url.contains("vfs=litebucket") || url.contains("vfs=s3ltx") {
                                 cc = cc
                                     .initialize("PRAGMA busy_timeout = 15000")
                                     .initialize("PRAGMA foreign_keys = ON");
@@ -881,7 +881,7 @@ impl TenantManager {
 }
 
 fn local_sqlite_file_path(url: &str) -> Option<PathBuf> {
-    if url.contains("vfs=litevault") || url.contains("vfs=s3ltx") || url.contains(":memory:") {
+    if url.contains("vfs=litebucket") || url.contains("vfs=s3ltx") || url.contains(":memory:") {
         return None;
     }
     let rest = url
@@ -907,7 +907,7 @@ fn ensure_local_sqlite_parent_dir(url: &str) {
 /// Automatically discover local SQLite tenant databases matching `sqlite://<dir>/{tenant}/<file>`
 /// or `sqlite://<dir>/{tenant}.sqlite3`.
 fn scan_local_sqlite_tenants(template: &str) -> Option<Vec<String>> {
-    if template.contains("vfs=litevault")
+    if template.contains("vfs=litebucket")
         || template.contains("vfs=s3ltx")
         || template.contains(":memory:")
     {

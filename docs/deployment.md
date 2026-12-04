@@ -1,6 +1,6 @@
 # Deployment Guide
 
-`laravel-tenanted` is designed to deploy cleanly across **every** Rust hosting topology — from a single $5 VPS running SQLite-per-tenant, to Fly.io / Kamal containers with persistent volumes, to stateless Laravel Cloud / Kubernetes pods running PostgreSQL or LiteVault S3/R2 SQLite.
+`laravel-tenanted` is designed to deploy cleanly across **every** Rust hosting topology — from a single $5 VPS running SQLite-per-tenant, to Fly.io / Kamal containers with persistent volumes, to stateless Laravel Cloud / Kubernetes pods running PostgreSQL or LiteBucket S3/R2 SQLite.
 
 ---
 
@@ -8,10 +8,10 @@
 
 | Platform | Recommended Storage | Config Template | Notes |
 |---|---|---|---|
-| **Single VPS / Hetzner / Kamal** | Local SQLite on NVMe + Litestream or LiteVault Gear 1 WAL backup | `sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc` | Zero DB server ops, sub-millisecond reads, mount `/data` volume |
+| **Single VPS / Hetzner / Kamal** | Local SQLite on NVMe + Litestream or LiteBucket Gear 1 WAL backup | `sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc` | Zero DB server ops, sub-millisecond reads, mount `/data` volume |
 | **Fly.io / Render / Railway** | Local SQLite on persistent volume | `sqlite:///data/tenants/{tenant}/main.sqlite3?mode=rwc` | Single writer region or Fly Replay for multi-region |
 | **Laravel Cloud / Stateless Containers** | PostgreSQL (`default-features = false, features = ["postgres"]`) | `postgres://user:pass@host/tenant_{tenant}` | Horizontal scaling out of the box |
-| **Laravel Cloud / Ephemeral Containers (SQLite)** | LiteVault S3/R2 SQLite VFS | `laravel_rust_litevault::tenanted_database_url("tenants/{tenant}/main")` | Zero local disk required + per-tenant HKDF AES-256-GCM encryption |
+| **Laravel Cloud / Ephemeral Containers (SQLite)** | LiteBucket S3/R2 SQLite VFS | `laravel_rust_litebucket::tenanted_database_url("tenants/{tenant}/main")` | Zero local disk required + per-tenant HKDF AES-256-GCM encryption |
 
 ---
 
@@ -88,5 +88,5 @@ docker run -d --name my-saas \
 - **Run eager migrations on deploy** — Execute `my-saas tenant:migrate --all` as a release/pre-start hook so every tenant schema is upgraded before traffic hits.
 - **Isolate your cache** — `.with_tenancy()` automatically registers the in-memory `"tenanted"` default cache store (`tenant:{id}:*`). For multi-instance deployments sharing **Redis**, wrap it with `laravel_tenanted::cache_store("redis")?` (or `TenantedCacheStore::new(redis_store)`).
 - **Backups & offboarding:**
-  - For local SQLite, back up `/data/tenants/` continuously (e.g. `litevault replicate --tenants-dir /data/tenants --per-tenant-key` or Litestream) — every tenant is an independent `.sqlite3` file you can restore or export individually!
-  - For GDPR / customer offboarding, run `my-saas tenant:delete <tenant> --force` (or wire `TenantConfig::on_delete` to `DROP DATABASE` / `litevault shred`).
+  - For local SQLite, back up `/data/tenants/` continuously (e.g. `litebucket replicate --tenants-dir /data/tenants --per-tenant-key` or Litestream) — every tenant is an independent `.sqlite3` file you can restore or export individually!
+  - For GDPR / customer offboarding, run `my-saas tenant:delete <tenant> --force` (or wire `TenantConfig::on_delete` to `DROP DATABASE` / `litebucket shred`).

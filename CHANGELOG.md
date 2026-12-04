@@ -37,7 +37,7 @@ All notable changes to `laravel-tenanted` will be documented in this file.
 ## [0.1.0] - 2026-12-03
 
 ### Added
-- Storage-agnostic database-per-tenant support for `laravel-rust` (works with local SQLite, PostgreSQL, MySQL, or LiteVault).
+- Storage-agnostic database-per-tenant support for `laravel-rust` (works with local SQLite, PostgreSQL, MySQL, or LiteBucket).
 - Native `DatabaseManager::using_connection` integration so vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, route model binding, DB validation (`unique`/`exists`), and `laravel::task::spawn` automatically route to the active tenant.
 - Fail-closed `TenantConfig::require_tenant()` guard and `TenantConfig::auto_create(false)` (`404 TenantNotFound`).
 - Typed `TenantedError` with `#[derive(laravel::errors::Status)]` HTTP status rendering (`400` / `404` / `409` / `500`) and strict InfoSec `sanitize_tenant_id` validation.

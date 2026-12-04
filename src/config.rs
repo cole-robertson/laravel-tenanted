@@ -25,7 +25,7 @@ pub type TenantListerFn = Arc<dyn Fn() -> laravel::Result<Vec<String>> + Send + 
 /// Custom hook that checks whether a tenant database already exists (used when `auto_create(false)`).
 pub type TenantExistsFn = Arc<dyn Fn(&str) -> laravel::Result<bool> + Send + Sync>;
 
-/// Custom hook that deletes a tenant's backing database (e.g., `DROP DATABASE` or `litevault shred`).
+/// Custom hook that deletes a tenant's backing database (e.g., `DROP DATABASE` or `litebucket shred`).
 pub type TenantDeleteFn = Arc<dyn Fn(&str) -> laravel::Result<()> + Send + Sync>;
 
 /// One ordered migration applied idempotently to each tenant database and recorded in its
@@ -100,7 +100,7 @@ impl IntoTenantMigration for &'static str {
 pub struct TenantConfig {
     /// Database URL template containing `{tenant}` (or `%{tenant}`), e.g.:
     /// - Plain SQLite: `"sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc"`
-    /// - LiteVault VFS: `laravel_rust_litevault::tenanted_database_url("tenants/{tenant}/main")`
+    /// - LiteBucket VFS: `laravel_rust_litebucket::tenanted_database_url("tenants/{tenant}/main")`
     /// - Postgres: `"postgres://user:pass@localhost/tenant_{tenant}"`
     pub url_template: String,
     /// Prefix for dynamic `DatabaseManager` connection names (default `"tenant_"` -> `"tenant_acme"`).
@@ -392,7 +392,7 @@ impl TenantConfig {
     }
 
     /// Provide a custom deletion hook for `delete(...)` / `tenant:delete` (e.g., `DROP DATABASE`
-    /// on Postgres/MySQL or `litevault shred` on S3/R2). Local SQLite databases are deleted
+    /// on Postgres/MySQL or `litebucket shred` on S3/R2). Local SQLite databases are deleted
     /// automatically (including `-wal` and `-shm` sidecar files) when unset.
     pub fn on_delete<F>(mut self, deleter: F) -> Self
     where

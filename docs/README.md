@@ -15,7 +15,7 @@ Welcome to the documentation for **`laravel-tenanted`** — database-per-tenant 
 5. **[Inertia + React Starter Kit: Org Switcher & Super-Admin Tenancy](inertia-org-switcher.md)**
    Drop-in recipe for adding `.session("active_org")`, central `User`/`Organization`/`OrganizationMembership` models, super-admin org switching, and a shadcn/React `<OrgSwitcher />` sidebar menu to `laravel-rust` + Inertia apps.
 6. **[Deployment Guide](deployment.md)**
-   Deploying with Docker / VPS / Kamal, Fly.io persistent volumes, Laravel Cloud + PostgreSQL, or ephemeral SQLite with LiteVault — plus wildcard TLS, reverse proxies, backups, and GDPR offboarding.
+   Deploying with Docker / VPS / Kamal, Fly.io persistent volumes, Laravel Cloud + PostgreSQL, or ephemeral SQLite with LiteBucket — plus wildcard TLS, reverse proxies, backups, and GDPR offboarding.
 
 ## Starter App & API Docs
 

@@ -15,7 +15,7 @@ Inspired by Rails' `activerecord-tenanted` and built natively on `laravel-rust`'
 
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
 - **Fail-closed by default** — `.with_tenancy()` enables fail-closed mode automatically (or call `.require_tenant()` on manual `TenantConfig`) so any accidental query outside a tenant scope errors immediately instead of leaking or mutating the wrong database.
-- **Storage-agnostic** — works with **local SQLite** (default), **PostgreSQL**, **MySQL**, or **S3/R2-backed SQLite (LiteVault)** by changing a single URL template.
+- **Storage-agnostic** — works with **local SQLite** (default), **PostgreSQL**, **MySQL**, or **S3/R2-backed SQLite (LiteBucket)** by changing a single URL template.
 - **Full-stack tenant isolation** — HTTP subdomain/header/custom resolution (with automatic `TrustHosts` & anti-spoofing), `Tenant` & `Option<Tenant>` controller extractors, automatic `laravel::context` propagation to queued jobs & structured logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()` / `storage_disk("s3")` with traversal protection), transactional schema migrations, in-flight-pinned LRU pool eviction, lifecycle events, and 5 native Artisan commands.
 
 ---
@@ -23,7 +23,7 @@ Inspired by Rails' `activerecord-tenanted` and built natively on `laravel-rust`'
 ## Installation
 
 ```toml
-# SQLite (default — ideal for local-first, VPS, Kamal, Fly.io, edge, or LiteVault):
+# SQLite (default — ideal for local-first, VPS, Kamal, Fly.io, edge, or LiteBucket):
 [dependencies]
 laravel-tenanted = "0.1"
 
@@ -144,7 +144,7 @@ cargo run -- tenant:list
 | **Local SQLite** *(default)* | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | Single-box VPS, Kamal, Fly.io volumes, local-first, edge devices |
 | **PostgreSQL** | `postgres://user:pass@host/tenant_{tenant}` | Laravel Cloud, managed Postgres clusters, stateless containers |
 | **MySQL** | `mysql://user:pass@host/tenant_{tenant}` | Managed MySQL / PlanetScale |
-| **LiteVault (S3/R2 SQLite VFS)** | `laravel_rust_litevault::tenanted_database_url("tenants/{tenant}/main")` | Ephemeral containers with SQLite-per-tenant + per-tenant HKDF encryption |
+| **LiteBucket (S3/R2 SQLite VFS)** | `laravel_rust_litebucket::tenanted_database_url("tenants/{tenant}/main")` | Ephemeral containers with SQLite-per-tenant + per-tenant HKDF encryption |
 
 ---
 
@@ -154,7 +154,7 @@ Verified end-to-end against real infrastructure (no mocks):
 
 - **500-Tenant SQLite Scale Proof (`TENANT_MAX_OPEN=16`)**: Provisioned 500 physical SQLite databases in `0.49s` (`1,029 tenants/s`), hammered **5,000 random-access concurrent ops in `1.88s` (`2,653 req/s`, `p50 3.4ms`)** across **5,840 live LRU evictions** with **43.8 MiB RSS**, **65 open FDs**, `0` errors, `0` leaks, and `500/500` verified.
 - **Crash & Multi-Process Durability**: Mid-load `SIGKILL` (`kill -9`) across 10 concurrent tenants (`169/169` acked rows survived, `PRAGMA integrity_check = ok` on all 11 DBs); 2 separate servers hammering the same SQLite directory (`640` cross-process ops, `0` `SQLITE_BUSY`, `0` leaks).
-- **Multi-Database & Infrastructure Matrix**: Full migrations (`create_table` + `alter_table`), models, per-tenant `unique` validation, Route Model Binding + IDOR `404`, transactions/rollbacks, LRU eviction, and delete cleanup verified live on **PostgreSQL 15.1**, **MySQL 8.0.31**, **Redis/Valkey**, **S3 (RustFS)**, **Local SQLite**, and **LiteVault**.
+- **Multi-Database & Infrastructure Matrix**: Full migrations (`create_table` + `alter_table`), models, per-tenant `unique` validation, Route Model Binding + IDOR `404`, transactions/rollbacks, LRU eviction, and delete cleanup verified live on **PostgreSQL 15.1**, **MySQL 8.0.31**, **Redis/Valkey**, **S3 (RustFS)**, **Local SQLite**, and **LiteBucket**.
 
 ---
 
@@ -167,7 +167,7 @@ Read the full guides in [`docs/`](docs/):
 - **[Models, Migrations & Central Data](docs/models-migrations-and-central.md)** — Tenanted vs. central models, `without_tenant`, `using_tenant`, `for_each`, zero-`Box::pin` schema blueprint migrations, LRU connection eviction, and Artisan CLI.
 - **[Queues, Cache, Storage, Events & Testing](docs/queues-cache-and-events.md)** — `laravel::context` job propagation, `"tenanted"` cache & atomic locks, `TenantedStorage` (`tenants/{id}/...`), lifecycle events, and isolated multi-tenant testing with `TempTenants`.
 - **[Inertia + React Starter Kit: Org Switcher & Super-Admin Tenancy](docs/inertia-org-switcher.md)** — Drop-in org/account switcher and super-admin workspace switching for `laravel-rust` + Inertia apps.
-- **[Deployment Guide](docs/deployment.md)** — Production checklists for Docker/VPS, Fly.io, Kamal, Laravel Cloud (Postgres or LiteVault), wildcard TLS, backups, and offboarding.
+- **[Deployment Guide](docs/deployment.md)** — Production checklists for Docker/VPS, Fly.io, Kamal, Laravel Cloud (Postgres or LiteBucket), wildcard TLS, backups, and offboarding.
 
 ---
 

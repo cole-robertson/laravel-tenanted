@@ -1,5 +1,5 @@
 //! Storage-agnostic **database-per-tenant** support for `laravel-rust` — the idiomatic Rust
-//! equivalent of Rails' `activerecord-tenanted`, with **zero dependency on LiteVault**.
+//! equivalent of Rails' `activerecord-tenanted`, with **zero dependency on LiteBucket**.
 //!
 //! Built natively on `laravel::db::DatabaseManager`, `DatabaseManager::using_connection`,
 //! `laravel::context`, `laravel::queue::Middleware`, `laravel::cache::Store`, `laravel::storage`,
@@ -9,7 +9,7 @@
 //! logs) is **automatically tenant-scoped** across:
 //! - **Plain local SQLite** (`sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, default),
 //! - **PostgreSQL / MySQL** (`postgres://user:pass@host/tenant_{tenant}`), or
-//! - **LiteVault S3/R2 SQLite VFS** (`laravel_rust_litevault::tenanted_database_url("tenants/{tenant}/main")`).
+//! - **LiteBucket S3/R2 SQLite VFS** (`laravel_rust_litebucket::tenanted_database_url("tenants/{tenant}/main")`).
 //!
 //! # Quick Start
 //!

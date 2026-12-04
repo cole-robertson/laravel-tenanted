@@ -182,7 +182,7 @@ For local `sqlite://` URLs, `TenantManager` automatically applies production-saf
 
 For local SQLite templates (`sqlite://storage/tenants/{tenant}/main.sqlite3`), `list_tenants()`, `exists()`, and `delete()` work automatically out of the box (scanning the directory and cleaning up `-wal`/`-shm` sidecars on delete).
 
-For **PostgreSQL**, **MySQL**, or **S3/R2 (LiteVault)**, plug in your own hooks on `TenantConfig`:
+For **PostgreSQL**, **MySQL**, or **S3/R2 (LiteBucket)**, plug in your own hooks on `TenantConfig`:
 
 ```rust
 let config = TenantConfig::new("postgres://user:pass@db.internal/tenant_{tenant}")
@@ -195,7 +195,7 @@ let config = TenantConfig::new("postgres://user:pass@db.internal/tenant_{tenant}
         Ok(tenant == "acme" || tenant == "globex")
     })
     .on_delete(|tenant| {
-        // Run DROP DATABASE or `litevault shred`
+        // Run DROP DATABASE or `litebucket shred`
         tracing::info!(%tenant, "deleting remote tenant");
         Ok(())
     });

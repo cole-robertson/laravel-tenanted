@@ -373,8 +373,8 @@ ${topbar({ active: 'home' })}
         <article class="card">
           <div class="card-num">04</div>
           <h3>Storage-agnostic</h3>
-          <p>Swap one URL template to move between local SQLite, PostgreSQL, MySQL, or LiteVault (SQLite on S3/R2 with per-tenant encryption).</p>
-          <div class="backends"><span>SQLite</span><span>Postgres</span><span>MySQL</span><span>LiteVault</span></div>
+          <p>Swap one URL template to move between local SQLite, PostgreSQL, MySQL, or LiteBucket (SQLite on S3/R2 with per-tenant encryption).</p>
+          <div class="backends"><span>SQLite</span><span>Postgres</span><span>MySQL</span><span>LiteBucket</span></div>
           <a class="textlink" href="/docs/deployment/">Deployment guide ${ICON.arrow}</a>
         </article>
       </div>
@@ -397,7 +397,7 @@ ${topbar({ active: 'home' })}
       <div class="matrix">
         <div class="matrix-item"><strong>SIGKILL mid-load</strong><span>169/169 acked rows survived; <code>integrity_check = ok</code> on all 11 DBs</span></div>
         <div class="matrix-item"><strong>Two processes, one directory</strong><span>640 cross-process ops, 0 <code>SQLITE_BUSY</code></span></div>
-        <div class="matrix-item"><strong>Verified live on</strong><span>PostgreSQL 15.1 · MySQL 8.0.31 · Redis/Valkey · S3 (RustFS) · SQLite · LiteVault</span></div>
+        <div class="matrix-item"><strong>Verified live on</strong><span>PostgreSQL 15.1 · MySQL 8.0.31 · Redis/Valkey · S3 (RustFS) · SQLite · LiteBucket</span></div>
       </div>
     </div>
   </section>
