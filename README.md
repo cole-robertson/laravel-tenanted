@@ -160,7 +160,15 @@ Verified end-to-end against real infrastructure (no mocks):
 
 ---
 
-## Documentation
+## Documentation & Agent Skill
+
+Install the official coding-agent skill (bundles version-matched Markdown docs inside the crate, just like `laravel-rust`):
+
+```sh
+npx skills@latest add cole-robertson/laravel-tenanted --skill laravel-tenanted
+```
+
+Or point your agent at **[`https://tenanted.dev/llms.txt`](https://tenanted.dev/llms.txt)** ([`llms-full.txt`](https://tenanted.dev/llms-full.txt)).
 
 Read the full guides in [`docs/`](docs/):
 
