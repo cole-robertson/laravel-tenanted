@@ -172,18 +172,19 @@ Or point your agent at **[`https://tenanted.dev/llms.txt`](https://tenanted.dev/
 
 Read the full guides in [`docs/`](docs/):
 
-- **[Getting Started & Architecture](docs/getting-started.md)** — How `laravel-tenanted` works under the hood, 1-line `.with_tenancy()` setup, fail-closed mode, and choosing a backend.
+- **[Getting Started & Architecture](docs/getting-started.md)** — Why SQLite makes database-per-tenant practical, how `laravel-tenanted` works under the hood, 1-line `.with_tenancy()` setup, and fail-closed safety.
+- **[Configuration Reference & Real-World Recipes](docs/configuration.md)** — Every `TENANT_*` env var, all 27 `TenancyBuilder` methods, Laravel Cloud + LiteBucket auto-setup, custom domains, Postgres schema-per-tenant, and shadcn UI SDK starter kit setup.
 - **[Tenant Resolution & Routing](docs/resolution-and-routing.md)** — Subdomains, `TrustHosts`, anti-spoofing, headers, signed sessions (`.session("active_org")`), custom `resolve_tenant` closures, `Tenant` / `Option<Tenant>` extractors, Route Model Binding, and per-tenant validation.
 - **[Models, Migrations & Central Data](docs/models-migrations-and-central.md)** — Tenanted vs. central models, `without_tenant`, `using_tenant`, `for_each`, zero-`Box::pin` schema blueprint migrations, LRU connection eviction, and Artisan CLI.
 - **[Queues, Cache, Storage, Events & Testing](docs/queues-cache-and-events.md)** — `laravel::context` job propagation, `"tenanted"` cache & atomic locks, `TenantedStorage` (`tenants/{id}/...`), lifecycle events, and isolated multi-tenant testing with `TempTenants`.
 - **[Inertia + React Starter Kit: Org Switcher & Super-Admin Tenancy](docs/inertia-org-switcher.md)** — Drop-in org/account switcher and super-admin workspace switching for `laravel-rust` + Inertia apps.
-- **[Deployment Guide](docs/deployment.md)** — Production checklists for Docker/VPS, Fly.io, Kamal, Laravel Cloud (Postgres or LiteBucket), wildcard TLS, backups, and offboarding.
+- **[Deployment Guide](docs/deployment.md)** — Production checklists for Laravel Cloud + LiteBucket, Docker/VPS, Fly.io, Kamal, Postgres schema-per-tenant, wildcard TLS, backups, and offboarding.
 
 ---
 
 ## Deployable Example App
 
-See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.1"`.
+See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.2"`.
 
 For a minimal single-file example right inside this crate:
 
