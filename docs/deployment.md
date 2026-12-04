@@ -41,7 +41,44 @@ When serving `<tenant>.myapp.com`:
 
 ---
 
-## 4. Docker Deployment (Multi-Stage Rust Binary + Persistent Volume)
+## 4. Laravel Cloud Auto-Setup with LiteBucket (Zero Postgres, Zero Persistent Disk)
+
+If you deploy on **Laravel Cloud** and want database-per-tenant SQLite **without paying for a Postgres cluster or mounting a disk**:
+
+1. **Attach a Laravel Cloud Object Storage (R2) bucket** to your environment. Laravel Cloud automatically injects `FILESYSTEM_ENDPOINT`, `FILESYSTEM_BUCKET`, `FILESYSTEM_ACCESS_KEY_ID`, `FILESYSTEM_SECRET_ACCESS_KEY`, and `FILESYSTEM_REGION`. `laravel-litebucket` discovers all of them automatically — **zero S3 credentials to copy-paste**.
+2. **Set two environment variables** in Laravel Cloud:
+   ```dotenv
+   LITEBUCKET_VFS=1
+   LITEBUCKET_ENCRYPTION_KEY=pass:your-strong-secret-passphrase
+   ```
+3. **Wire `.with_litebucket()` + `t.litebucket_from_env()`:**
+   ```rust
+   use laravel_litebucket::prelude::*;
+   use laravel_tenanted::WithTenancy;
+
+   Application::configure()
+       .with_litebucket()
+       .with_migrations(migrations())
+       .with_tenancy_using(|t| {
+           t.litebucket_from_env()
+               .central_connection("central")
+               .auto_create(false);
+       })
+   ```
+4. **Use strict durability for central auth/org tables** in `src/config/database.rs`:
+   ```rust
+   let central_url = if std::env::var("LITEBUCKET_VFS").as_deref() == Ok("1") {
+       laravel_litebucket::database_url_strict("central/main")
+   } else {
+       "sqlite://storage/database/central.sqlite3?mode=rwc".to_owned()
+   };
+   ```
+
+When Laravel Cloud stops, hibernates, or redeploys your container, the fresh cold pod boots in ~1 second from zero local disk and hydrates both `central/main` and every `tenants/<slug>/main` database directly from your R2 bucket with per-tenant HKDF AES-256-GCM encryption. See the [Configuration Reference](configuration.md) and [litebucket.dev](https://litebucket.dev) for full details.
+
+---
+
+## 5. Docker Deployment (Multi-Stage Rust Binary + Persistent Volume)
 
 A complete working `Dockerfile` and `fly.toml` live in [`examples/deployable-saas/`](../examples/deployable-saas/). The core pattern:
 
@@ -80,7 +117,7 @@ docker run -d --name my-saas \
 
 ---
 
-## 5. Production Checklist
+## 6. Production Checklist
 
 - **Keep fail-closed mode enabled** — `.with_tenancy()` enables `require_tenant` by default (or call `TenantConfig::require_tenant()` if registering manually), guaranteeing no controller, job, or command can accidentally query a tenanted model outside a tenant scope.
 - **Keep `.auto_create(false)` in production** — `.with_tenancy()` sets `auto_create(false)` automatically when `APP_ENV=production`, preventing random bots hitting `spam1234.myapp.com` from creating thousands of empty tenant databases on disk! Provision customers explicitly during onboarding via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.

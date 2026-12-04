@@ -50,14 +50,14 @@ Incoming Request (acme.myapp.com)
 ```toml
 # Cargo.toml (SQLite default)
 [dependencies]
-laravel-tenanted = "0.1"
+laravel-tenanted = "0.2"
 ```
 
 If your app uses PostgreSQL or MySQL and does not need SQLite:
 
 ```toml
 [dependencies]
-laravel-tenanted = { version = "0.1", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
 ```
 
 ### 2. Enable Tenancy in 1 Line

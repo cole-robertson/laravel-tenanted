@@ -6,7 +6,9 @@ Welcome to the documentation for **`laravel-tenanted`** — database-per-tenant 
 
 1. **[Getting Started & Architecture](getting-started.md)**
    How `DatabaseManager::using_connection`, `laravel::context`, and `require_tenant()` work under the hood, adding `laravel-tenanted` to an existing app, and strict InfoSec tenant ID sanitization.
-2. **[Tenant Resolution & Routing](resolution-and-routing.md)**
+2. **[Configuration Reference & Real-World Recipes](configuration.md)**
+   Every `TENANT_*` environment variable, all 27 `TenancyBuilder` methods, plus copy-pasteable recipes for Laravel Cloud + LiteBucket auto-setup, custom customer domains, Postgres-per-tenant, and shadcn's UI SDK starter kit.
+3. **[Tenant Resolution & Routing](resolution-and-routing.md)**
    Subdomains + automatic `TrustHosts`, HTTP headers, custom `resolve_tenant` closures, `Tenant` & `Option<Tenant>` controller extractors, Route Model Binding isolation, per-tenant validation (`unique` / `exists`), and typed HTTP errors.
 3. **[Models, Migrations & Central Data](models-migrations-and-central.md)**
    Tenanted models vs. `#[model(connection = "central")]`, `without_tenant`, `using_tenant`, `for_each`, transactional schema blueprint migrations, LRU connection pool eviction, custom hooks, and built-in `tenant:*` Artisan commands.
