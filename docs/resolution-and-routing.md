@@ -19,17 +19,17 @@ laravel::Application::configure()
 
 What this configures automatically:
 - Extracts `<tenant>` from `<tenant>.myapp.com` (case-insensitive, port-stripped, trailing FQDN dot stripped, HTTP/2 `:authority` aware, ignores `www`/`api`/`admin` by default).
-- **Subdomain takes strict precedence** over `X-Tenant-ID` header fallback (preventing header spoofing on tenant subdomains), and rejects duplicate/non-ASCII headers with `400 Bad Request`.
-- Automatically updates `laravel-rust`'s `TrustHosts` middleware to allow `myapp.com`, `*.myapp.com`, `localhost`, `127.0.0.1`, and the host from `APP_URL`. Disable with `.without_auto_trust_hosts()` if you manage `TrustHosts` manually.
+- **Subdomain-only by default** — untrusted `X-Tenant-ID` headers on apex or ignored subdomains (`www`/`api`/`admin`) are ignored unless you explicitly opt in via `.with_header_fallback("x-tenant-id")`. Duplicate/non-ASCII headers and `Host`/URI `:authority` mismatches are rejected with `400 Bad Request`.
+- Automatically updates `laravel-rust`'s `TrustHosts` middleware to allow `myapp.com`, `*.myapp.com`, and the host from `APP_URL` (plus `localhost`/`127.0.0.1` in non-production environments only). Disable with `.without_auto_trust_hosts()` if you manage `TrustHosts` manually.
 
-To disable header fallback completely in production (`subdomain_only`) or customize ignored subdomains:
+To customize ignored subdomains or explicitly opt in to an `X-Tenant-ID` header fallback (e.g. for local dev or trusted API gateways):
 
 ```rust
 laravel::Application::configure()
     .with_tenancy_using(|t| {
         t.subdomain("myapp.com")
             .ignore_subdomains(["www", "api", "admin", "status"])
-            .subdomain_only();
+            .with_header_fallback("x-tenant-id");
     })
 ```
 

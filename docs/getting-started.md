@@ -109,7 +109,7 @@ laravel::Application::configure()
 With `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automatically wires:
 - **Database template & pool limits** from env vars (defaulting to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, `max_open_tenants = 64`, `max_connections_per_tenant = 4`)
 - **Fail-closed mode (`require_tenant`)** enabled by default so accidental queries outside a tenant scope fail loudly instead of leaking data
-- **`ResolveTenantMiddleware` + `TrustHosts`** auto-configured from `TENANT_BASE_DOMAIN` / `APP_URL` (ignoring `www`, `api`, `admin`), with `X-Tenant-ID` header fallback (call `.subdomain_only()` to disable header fallback)
+- **`ResolveTenantMiddleware` + `TrustHosts`** auto-configured from `TENANT_BASE_DOMAIN` / `APP_URL` (ignoring `www`, `api`, `admin`), strictly subdomain-only by default so untrusted `X-Tenant-ID` headers on apex/ignored subdomains are ignored (call `.with_header_fallback("x-tenant-id")` or set `TENANT_HEADER=x-tenant-id` to opt in)
 - **Tenant-isolated `"tenanted"` cache store** registered and set as the default cache store (opt out with `.keep_default_cache()` or `.without_tenanted_cache()`)
 - **All 5 `tenant:*` Artisan commands** (`tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, `tenant:delete`)
 

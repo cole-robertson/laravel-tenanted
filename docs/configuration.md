@@ -10,7 +10,7 @@ Every `laravel-tenanted` setting can be configured **from environment variables*
 |---|---|---|
 | `TENANT_DATABASE_URL` | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | Per-tenant database URL template. Must contain `{tenant}` (or `%{tenant}`). Alias: `TENANT_DATABASE_URL_TEMPLATE`. |
 | `TENANT_BASE_DOMAIN` | Inferred from `APP_URL` host (if non-loopback) | Base domain for wildcard subdomain routing (`acme.<domain>`). Auto-configures `TrustHosts` for `<domain>` and `*.<domain>`. |
-| `TENANT_HEADER` | `x-tenant-id` | HTTP header fallback when no subdomain matches. Set to empty (`TENANT_HEADER=`) to disable header resolution completely. |
+| `TENANT_HEADER` | `x-tenant-id` (when no `TENANT_BASE_DOMAIN`) / disabled (when subdomain active) | HTTP header tenant resolver (or explicit header fallback alongside `TENANT_BASE_DOMAIN`). Set to empty (`TENANT_HEADER=`) to disable header resolution completely. |
 | `TENANT_REQUIRE` | `true` | Fail-closed guard: queries on tenanted models outside a tenant scope fail with `NoTenant` instead of hitting a shared DB. |
 | `TENANT_AUTO_CREATE` | `false` when `APP_ENV=production`, `true` otherwise | Automatically create & migrate a tenant DB on first request. Keep `false` in production so bot traffic cannot create DBs. |
 | `TENANT_MAX_OPEN` | `64` | Maximum open tenant connection pools cached in the LRU pool before least-recently-used idle pools are evicted. |
@@ -40,7 +40,8 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 | Method | Signature | What it does |
 |---|---|---|
 | `subdomain` | `t.subdomain("myapp.com")` | Resolves `<tenant>.myapp.com` and registers `TrustHosts` for `myapp.com` + `*.myapp.com`. |
-| `subdomain_only` | `t.subdomain_only()` | Disables `X-Tenant-ID` header fallback so only subdomains resolve tenants. |
+| `subdomain_only` | `t.subdomain_only()` | Disables any HTTP header fallback so only subdomains resolve tenants (already the default on `t.subdomain(...)`). |
+| `with_header_fallback` | `t.with_header_fallback("x-tenant-id")` | Explicitly opts in to an HTTP header fallback when subdomain resolution does not match (e.g. local dev or trusted API gateway). |
 | `header` | `t.header("x-tenant-id")` | Resolves tenants from a custom HTTP header. |
 | `session` | `t.session("active_org")` | Resolves tenants from a Laravel session key (ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. |
 | `resolve_tenant` | `t.resolve_tenant(\|req\| Box::pin(async move { ... }))` | Custom async tenant resolver closure (e.g. custom customer domains, JWT claims, API keys). |
