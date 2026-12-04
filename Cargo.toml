@@ -1,6 +1,6 @@
 [package]
 name = "laravel-tenanted"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -24,10 +24,10 @@ mysql = ["laravel-rust/database-mysql"]
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false }
-laravel-rust = { version = ">=0.1.2, <0.2", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
-laravel-rust = { version = ">=0.1.2, <0.2", features = ["database-sqlite"] }
+laravel-rust = { version = "0.2", features = ["database-sqlite"] }
