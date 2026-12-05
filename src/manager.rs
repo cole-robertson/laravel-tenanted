@@ -337,6 +337,20 @@ impl TenantManager {
         Ok(false)
     }
 
+    /// Non-blocking async variant of [`Self::exists`] that offloads custom `exists_fn` hooks
+    /// (e.g. `laravel_litebucket::s3_tenant_exists`) onto Tokio's blocking thread pool so async
+    /// worker threads are never stalled on S3/R2 network I/O.
+    async fn exists_async(&self, clean: &str) -> laravel::Result<bool> {
+        if let Some(ref f) = self.config.exists_fn {
+            let f = Arc::clone(f);
+            let tid = clean.to_owned();
+            return tokio::task::spawn_blocking(move || f(&tid))
+                .await
+                .map_err(|e| laravel::Error::msg(format!("tenant exists hook task failed: {e}")))?;
+        }
+        self.exists(clean)
+    }
+
     /// Run an async block strictly scoped to `tenant_id`.
     ///
     /// Inside `fut`:
@@ -451,7 +465,7 @@ impl TenantManager {
             }
             .into());
         }
-        if !self.config.auto_create && !self.exists(clean)? {
+        if !self.config.auto_create && !self.exists_async(clean).await? {
             return Err(TenantedError::TenantNotFound {
                 tenant: clean.to_owned(),
             }
@@ -494,7 +508,7 @@ impl TenantManager {
         let clean = sanitize_tenant_id(tenant_id)?;
         let _tlock = self.lock_tenant(&clean).await;
 
-        if self.exists(&clean)? {
+        if self.exists_async(&clean).await? {
             return Err(TenantedError::TenantAlreadyExists { tenant: clean }.into());
         }
         let (conn, _) = self.open_connection_locked(&clean, true, false).await?;
@@ -522,7 +536,7 @@ impl TenantManager {
         let clean = sanitize_tenant_id(tenant_id)?;
         let _tlock = self.lock_tenant(&clean).await;
 
-        if !self.config.auto_create && !self.exists(&clean)? {
+        if !self.config.auto_create && !self.exists_async(&clean).await? {
             return Err(TenantedError::TenantNotFound { tenant: clean }.into());
         }
 
@@ -600,7 +614,7 @@ impl TenantManager {
         }
 
         let _tlock = self.lock_tenant(&clean).await;
-        if !self.config.auto_create && !self.exists(&clean)? {
+        if !self.config.auto_create && !self.exists_async(&clean).await? {
             return Err(TenantedError::TenantNotFound { tenant: clean }.into());
         }
         let (conn, _) = self.open_connection_locked(&clean, true, false).await?;
@@ -839,7 +853,7 @@ impl TenantManager {
         let clean = sanitize_tenant_id(tenant_id)?;
         let _tlock = self.lock_tenant(&clean).await;
 
-        if !self.exists(&clean)? {
+        if !self.exists_async(&clean).await? {
             return Err(TenantedError::TenantNotFound { tenant: clean }.into());
         }
 
@@ -914,7 +928,11 @@ impl TenantManager {
         }
 
         if let Some(ref deleter) = self.config.delete_fn {
-            deleter(&clean)?;
+            let deleter = Arc::clone(deleter);
+            let tid = clean.clone();
+            tokio::task::spawn_blocking(move || deleter(&tid))
+                .await
+                .map_err(|e| laravel::Error::msg(format!("tenant delete hook task failed: {e}")))??;
         } else if let Some(path) = local_sqlite_file_path(&self.config.render_url(&clean)?) {
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let candidate = PathBuf::from(format!("{}{suffix}", path.display()));

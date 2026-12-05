@@ -272,4 +272,4 @@ npx shadcn add shadcn/laravel-starter-kits/rust-react
 cargo add laravel-tenanted laravel-litebucket
 ```
 
-Or clone the ready-to-deploy reference app with Auth + Org Switcher + Super-Admin + LiteBucket R2 already wired: **[cole-robertson/laravel-rust-shadcn](https://github.com/cole-robertson/laravel-rust-shadcn)** (`tenancy-org-switcher` and `litebucket-demo` branches).
+Or clone the ready-to-deploy reference app with Auth + Org Switcher + Super-Admin + LiteBucket R2 already wired: **[cole-robertson/litebucket-laravel-demo](https://github.com/cole-robertson/litebucket-laravel-demo)** (`tenancy-org-switcher` and `litebucket-demo` branches).

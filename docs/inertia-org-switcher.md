@@ -1,6 +1,6 @@
 # Inertia + React Starter Kit: Org Switcher & Super-Admin Tenancy
 
-If you're building with the **`laravel-rust` + Inertia React starter kit** (`laravel-rust-shadcn`), you can add full database-per-tenant multi-tenancy — complete with a sidebar **Organization Switcher** and **Super-Admin org switching** — in minutes using `laravel-tenanted`'s built-in `.session("active_org")` resolver.
+If you're building with the **`laravel-rust` + Inertia React starter kit** (see the full reference repo at [`cole-robertson/litebucket-laravel-demo`](https://github.com/cole-robertson/litebucket-laravel-demo)), you can add full database-per-tenant multi-tenancy — complete with a sidebar **Organization Switcher** and **Super-Admin org switching** — in minutes using `laravel-tenanted`'s built-in `.session("active_org")` or path-based resolver.
 
 ---
 
