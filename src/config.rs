@@ -1,5 +1,6 @@
 //! Configuration, schema/SQL migration definitions, and pool statistics for `laravel-tenanted`.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -38,7 +39,7 @@ pub struct TenantMigration {
 
 #[derive(Clone)]
 pub(crate) enum MigrationKind {
-    Sql(&'static str),
+    Sql(Cow<'static, str>),
     Transaction(MigrationFn),
 }
 
@@ -47,7 +48,7 @@ impl TenantMigration {
     pub fn sql(name: impl Into<String>, sql: &'static str) -> Self {
         Self {
             name: name.into(),
-            kind: MigrationKind::Sql(sql),
+            kind: MigrationKind::Sql(Cow::Borrowed(sql)),
         }
     }
 
@@ -100,7 +101,7 @@ impl IntoTenantMigration for &'static str {
 pub struct TenantConfig {
     /// Database URL template containing `{tenant}` (or `%{tenant}`), e.g.:
     /// - Plain SQLite: `"sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc"`
-    /// - LiteBucket VFS: `laravel_rust_litebucket::tenanted_database_url("tenants/{tenant}/main")`
+    /// - LiteBucket VFS: `laravel_litebucket::tenanted_database_url("tenants/{tenant}/main")`
     /// - Postgres: `"postgres://user:pass@localhost/tenant_{tenant}"`
     pub url_template: String,
     /// Prefix for dynamic `DatabaseManager` connection names (default `"tenant_"` -> `"tenant_acme"`).
@@ -343,6 +344,37 @@ impl TenantConfig {
     /// Add a named raw SQL migration (`&'static str` for compile-time `SqlSafeStr` safety).
     pub fn sql_migration(mut self, name: impl Into<String>, sql: &'static str) -> Self {
         self.migrations.push(TenantMigration::sql(name, sql));
+        self
+    }
+
+    /// Add an idempotent `CREATE INDEX IF NOT EXISTS` migration for declaring composite or
+    /// covering indexes per tenant without hand-writing raw SQL boilerplate.
+    ///
+    /// ```rust,ignore
+    /// config.create_index(
+    ///     "2026_04_01_000001_idx_invoices_label_cents",
+    ///     "idx_invoices_label_cents",
+    ///     "invoices",
+    ///     "label, cents",
+    /// )
+    /// ```
+    pub fn create_index(
+        mut self,
+        migration_name: impl Into<String>,
+        index_name: impl AsRef<str>,
+        table: impl AsRef<str>,
+        columns_sql: impl AsRef<str>,
+    ) -> Self {
+        let sql = format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {} ({})",
+            index_name.as_ref().trim(),
+            table.as_ref().trim(),
+            columns_sql.as_ref().trim(),
+        );
+        self.migrations.push(TenantMigration {
+            name: migration_name.into(),
+            kind: MigrationKind::Sql(Cow::Owned(sql)),
+        });
         self
     }
 

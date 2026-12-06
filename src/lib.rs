@@ -9,7 +9,7 @@
 //! logs) is **automatically tenant-scoped** across:
 //! - **Plain local SQLite** (`sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, default),
 //! - **PostgreSQL / MySQL** (`postgres://user:pass@host/tenant_{tenant}`), or
-//! - **LiteBucket S3/R2 SQLite VFS** (`laravel_rust_litebucket::tenanted_database_url("tenants/{tenant}/main")`).
+//! - **LiteBucket S3/R2 SQLite VFS** (`laravel_litebucket::tenanted_database_url("tenants/{tenant}/main")`).
 //!
 //! # Quick Start
 //!
@@ -162,6 +162,11 @@ pub fn current_connection_name() -> Option<String> {
 /// all automatically configured so vanilla `Model::query()`, `create!(...)`, `db::table(...)`,
 /// `db::query!(...)`, `db::transaction(...)`, `laravel::cache`, and `laravel::queue` all target
 /// `tenant_id`.
+///
+/// When you need a direct `laravel::db::AnyConnection` handle inside `fut` (for example, for raw
+/// SQL or schema inspection), call [`connection`] (`laravel_tenanted::connection().await?`) rather
+/// than `laravel::db::connection("tenant")`, because tenant pools are registered dynamically under
+/// `tenant_<id>` rather than a static `"tenant"` connection name.
 pub async fn run<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>>,
@@ -179,6 +184,10 @@ where
 }
 
 /// Alias for [`run`] matching `laravel::db::using_connection`.
+///
+/// Inside the block, use normal `#[model]` / `laravel::db::table(...)` / `laravel::db::query!(...)`
+/// calls, or call [`connection`] (`laravel_tenanted::connection().await?`) whenever you need an
+/// explicit `AnyConnection` handle (do not call `laravel::db::connection("tenant")`).
 pub async fn using_tenant<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>>,
@@ -215,6 +224,9 @@ where
 
 /// Obtain the native `laravel::db::AnyConnection` for the currently active tenant (or fail with
 /// [`TenantedError::NoTenant`]).
+///
+/// Prefer this over `laravel::db::connection("tenant")` inside [`using_tenant`] / [`run`] blocks
+/// or tenant HTTP handlers, since each tenant's pool is registered dynamically as `tenant_<id>`.
 pub async fn connection() -> laravel::Result<AnyConnection> {
     let mgr = manager::resolve_manager().await?;
     let tid = manager::active_tenant(&mgr.config.context_key).ok_or(TenantedError::NoTenant)?;
@@ -288,10 +300,25 @@ pub async fn migrate(tenant_id: &str) -> laravel::Result<Vec<String>> {
     mgr.migrate(tenant_id).await
 }
 
-/// List all discovered and currently open tenants.
+/// Run pending migrations across all discovered tenants, stopping on the first error.
+pub async fn migrate_all() -> laravel::Result<Vec<(String, Vec<String>)>> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.migrate_all().await
+}
+
+/// Run pending migrations across all discovered tenants and return per-tenant outcomes.
+/// Pass `continue_on_error = true` so one broken tenant never halts a fleet rollout.
+pub async fn migrate_all_report(
+    continue_on_error: bool,
+) -> laravel::Result<Vec<(String, laravel::Result<Vec<String>>)>> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.migrate_all_report(continue_on_error).await
+}
+
+/// List all discovered and currently open tenants without blocking Tokio worker threads.
 pub async fn list() -> laravel::Result<Vec<String>> {
     let mgr = manager::resolve_manager().await?;
-    mgr.list_tenants()
+    mgr.list_tenants_async().await
 }
 
 /// Evict one tenant's connection pool from the LRU cache.
@@ -314,7 +341,7 @@ where
     Fut: Future<Output = laravel::Result<()>>,
 {
     let mgr = manager::resolve_manager().await?;
-    let tenants = mgr.list_tenants()?;
+    let tenants = mgr.list_tenants_async().await?;
     for tid in tenants {
         let tid_for_cb = tid.clone();
         mgr.run(&tid, f(tid_for_cb)).await?;

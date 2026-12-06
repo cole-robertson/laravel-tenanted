@@ -96,6 +96,16 @@ laravel_tenanted::for_each_in(["acme", "globex"], |tenant| async move {
 }).await?;
 ```
 
+> **Need a raw `AnyConnection` handle inside `using_tenant(...)`?** Call `laravel_tenanted::connection().await?` — **do not** call `laravel::db::connection("tenant")`. Tenant pools are registered dynamically under `tenant_<id>` (e.g. `"tenant_acme"`) and routed automatically via `using_connection`, so there is no static connection named `"tenant"`:
+>
+> ```rust
+> laravel_tenanted::using_tenant("acme", async {
+>     let conn = laravel_tenanted::connection().await?;
+>     let rows = conn.query("PRAGMA table_info(invoices)").select().await?;
+>     Ok(rows.len())
+> }).await?;
+> ```
+
 ---
 
 ## Migrations
@@ -119,9 +129,17 @@ laravel::Application::configure()
         })
         .alter_table("2026_02_15_000002_add_paid_at_to_invoices", "invoices", |table| {
             table.timestamp("paid_at").nullable();
-        });
+        })
+        .create_index(
+            "2026_02_16_000003_idx_invoices_paid_at",
+            "idx_invoices_paid_at",
+            "invoices",
+            "paid_at, id",
+        );
     })
 ```
+
+`.create_index(migration_name, index_name, table, columns_sql)` emits an idempotent `CREATE INDEX IF NOT EXISTS <index_name> ON <table> (<columns_sql>)` migration — ideal for declaring composite or covering SQLite indexes per tenant.
 
 For multi-step transactional migrations (seeding rows, inspecting schema, running multiple statements in one transaction), use `.schema_migration(...)`:
 
@@ -161,15 +179,16 @@ Because dormant or churned customers aren't touched during deploy, **deploy time
 
 #### 2. Eager Rollout (`tenant:migrate --all`)
 Run `cargo run -- tenant:migrate --all` (or `laravel_tenanted::migrate_all().await?`) as a release step when you want every tenant upgraded immediately:
-- Uses `list_tenants()` (local SQLite directory scan, `s3_discover_tenants(...)` via `t.litebucket()`, or your custom `discover_tenants` hook).
+- Uses `list_tenants_async()` (offloading custom S3/network `discover_tenants` hooks like `s3_discover_tenants(...)` onto `tokio::task::spawn_blocking` so Tokio worker threads are never blocked).
 - Iterates through tenants while **respecting `TENANT_MAX_OPEN` (LRU eviction)** — migrating 5,000 SQLite databases stays bounded in RAM and file descriptors because idle pools are purged as the loop progresses.
+- **Fleet-safe rollouts (`--continue-on-error`):** Pass `cargo run -- tenant:migrate --all --continue-on-error` (or call `tenants.migrate_all_report(true).await?` / `laravel_tenanted::migrate_all_report(true).await?`) so a single broken tenant never halts a multi-tenant rollout. Every tenant's status is printed and the command still exits non-zero if any tenant failed.
 - **Idempotent on partial failure:** each tenant migration runs in its own transaction. If tenant #427 fails on a data constraint, #1–#426 stay migrated, #427 rolls back cleanly, and re-running `tenant:migrate --all` skips already-migrated tenants automatically.
 
 #### 3. Background Queue Fan-Out (10,000+ Tenants)
 For very large fleets where you want eager backfills without blocking a release hook, enqueue one lightweight job per tenant onto a dedicated `migrations` queue while letting **lazy-on-first-touch** upgrade any active customer who arrives first:
 
 ```rust
-for tenant in laravel_tenanted::list_tenants()? {
+for tenant in laravel_tenanted::list().await? {
     MigrateTenantJob { tenant }.dispatch().on_queue("migrations").await?;
 }
 ```
@@ -249,6 +268,7 @@ cargo run -- tenant:list
 # Migrate one tenant or all discovered tenants
 cargo run -- tenant:migrate acme
 cargo run -- tenant:migrate --all
+cargo run -- tenant:migrate --all --continue-on-error
 
 # Evict one or all open tenant connection pools from RAM
 cargo run -- tenant:evict acme

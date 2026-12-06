@@ -311,6 +311,29 @@ impl TenancyBuilder {
         self
     }
 
+    /// Add an idempotent `CREATE INDEX IF NOT EXISTS` migration for declaring composite or
+    /// covering indexes per tenant.
+    ///
+    /// ```rust,ignore
+    /// t.create_index(
+    ///     "2026_04_01_000001_idx_invoices_label_cents",
+    ///     "idx_invoices_label_cents",
+    ///     "invoices",
+    ///     "label, cents",
+    /// );
+    /// ```
+    pub fn create_index(
+        &mut self,
+        migration_name: impl Into<String>,
+        index_name: impl AsRef<str>,
+        table: impl AsRef<str>,
+        columns_sql: impl AsRef<str>,
+    ) -> &mut Self {
+        let cfg = std::mem::replace(&mut self.config, TenantConfig::new(""));
+        self.config = cfg.create_index(migration_name, index_name, table, columns_sql);
+        self
+    }
+
     /// Add one ordered migration (accepts [`crate::TenantMigration`] or `&'static str`).
     pub fn migration(&mut self, migration: impl IntoTenantMigration) -> &mut Self {
         let cfg = std::mem::replace(&mut self.config, TenantConfig::new(""));
