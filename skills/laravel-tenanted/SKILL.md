@@ -35,6 +35,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 1. **Structural isolation, NOT row-level `tenant_id`:**
    - Do **not** add `tenant_id` columns or manual `WHERE tenant_id = ?` filters to tenanted models (`Project`, `Invoice`, etc.).
    - Write vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::transaction()`, Route Model Binding, and DB validation rules (`unique` / `exists`). `DatabaseManager::using_connection` routes them automatically inside the active tenant scope.
+   - When you need an explicit `AnyConnection` handle inside `using_tenant(...)` / `run(...)` blocks, call `laravel_tenanted::connection().await?` — **never** `laravel::db::connection("tenant")`, because tenant pools are registered dynamically as `tenant_<id>`.
 2. **Pin shared/central models explicitly:**
    - Any model stored in the central/landlord database (`User`, `Organization`, `OrganizationMembership`, billing/plans) **must** declare `#[model(connection = "central")]` and configure `.central_connection("central")` on `TenancyBuilder`.
    - When querying a central-only model or running code outside a tenant scope, use `#[model(connection = "central")]` or `laravel_tenanted::without_tenant(async { ... }).await`.
@@ -110,4 +111,4 @@ Always isolate tests in a temporary directory using `laravel_tenanted::testing::
 Before finishing any tenancy change:
 1. `cargo test` — including at least one cross-tenant isolation test.
 2. `cargo clippy --all-targets -- -D warnings`.
-3. Verify Artisan commands if migrations/hooks changed: `cargo run -- tenant:list`, `cargo run -- tenant:migrate --all`.
+3. Verify Artisan commands if migrations/hooks changed: `cargo run -- tenant:list`, `cargo run -- tenant:migrate --all` (or `--continue-on-error` for fleet rollouts).

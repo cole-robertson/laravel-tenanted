@@ -557,17 +557,50 @@ impl TenantManager {
     }
 
     /// Run pending migrations across all discovered tenants. Returns `(tenant_id, applied_migrations)`.
+    ///
+    /// Stops on the first tenant migration failure. For fleet rollouts that should continue past
+    /// individual tenant failures and collect a per-tenant report, use [`Self::migrate_all_report`].
     pub async fn migrate_all(&self) -> laravel::Result<Vec<(String, Vec<String>)>> {
-        let tenants = self.list_tenants()?;
+        let report = self.migrate_all_report(false).await?;
+        let mut results = Vec::with_capacity(report.len());
+        for (tid, outcome) in report {
+            results.push((tid, outcome?));
+        }
+        Ok(results)
+    }
+
+    /// Run pending migrations across all discovered tenants, returning per-tenant outcomes.
+    ///
+    /// - Uses [`Self::list_tenants_async`] so custom S3/network tenant discovery hooks never block
+    ///   Tokio worker threads.
+    /// - When `continue_on_error` is `false`, stops immediately on the first failing tenant (which
+    ///   is recorded as the final entry in the returned vector).
+    /// - When `continue_on_error` is `true`, continues migrating all remaining tenants even if one
+    ///   or more tenants fail, so a single broken tenant never halts a fleet rollout.
+    ///
+    /// Discovery errors fail the call itself; per-tenant migration errors are returned inline in
+    /// the report vector.
+    pub async fn migrate_all_report(
+        &self,
+        continue_on_error: bool,
+    ) -> laravel::Result<Vec<(String, laravel::Result<Vec<String>>)>> {
+        let tenants = self.list_tenants_async().await?;
         let mut results = Vec::with_capacity(tenants.len());
         for tid in tenants {
-            let applied = self.migrate(&tid).await?;
-            results.push((tid, applied));
+            let outcome = self.migrate(&tid).await;
+            let failed = outcome.is_err();
+            results.push((tid, outcome));
+            if failed && !continue_on_error {
+                break;
+            }
         }
         Ok(results)
     }
 
     /// Discover all known tenants (combining custom lister, local SQLite template scan, and open LRU pools).
+    ///
+    /// For async contexts where a custom [`TenantConfig::discover_tenants`] hook performs blocking
+    /// network or S3 I/O, prefer [`Self::list_tenants_async`].
     pub fn list_tenants(&self) -> laravel::Result<Vec<String>> {
         let mut set = BTreeSet::new();
         if let Some(ref lister) = self.config.lister {
@@ -582,12 +615,38 @@ impl TenantManager {
             }
         }
         {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for tid in &st.lru {
                 set.insert(tid.clone());
             }
         }
         Ok(set.into_iter().collect())
+    }
+
+    /// Non-blocking async variant of [`Self::list_tenants`] that offloads custom `discover_tenants`
+    /// hooks (e.g. `laravel_litebucket::s3_discover_tenants`) onto Tokio's blocking thread pool so
+    /// async worker threads are never stalled on S3/R2 network I/O.
+    pub async fn list_tenants_async(&self) -> laravel::Result<Vec<String>> {
+        if let Some(ref lister) = self.config.lister {
+            let lister = Arc::clone(lister);
+            let raw_tenants = tokio::task::spawn_blocking(move || lister())
+                .await
+                .map_err(|e| laravel::Error::msg(format!("tenant lister hook task failed: {e}")))??;
+            let mut set = BTreeSet::new();
+            for raw in raw_tenants {
+                if let Ok(clean) = sanitize_tenant_id(&raw) {
+                    set.insert(clean);
+                }
+            }
+            {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                for tid in &st.lru {
+                    set.insert(tid.clone());
+                }
+            }
+            return Ok(set.into_iter().collect());
+        }
+        self.list_tenants()
     }
 
     /// Obtain a native `laravel::db::AnyConnection` for `tenant_id`.
@@ -1161,8 +1220,13 @@ async fn run_migrations(
         let res = conn
             .transaction(async move |tx| {
                 match &kind {
-                    MigrationKind::Sql(sql) => {
+                    MigrationKind::Sql(std::borrow::Cow::Borrowed(sql)) => {
                         tx.query(*sql).statement().await?;
+                    }
+                    MigrationKind::Sql(std::borrow::Cow::Owned(sql)) => {
+                        tx.query(laravel::db::sqlx::AssertSqlSafe(sql.clone()))
+                            .statement()
+                            .await?;
                     }
                     MigrationKind::Transaction(step) => {
                         step(tx).await?;

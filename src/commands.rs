@@ -1,6 +1,6 @@
 //! Native `laravel-rust` Artisan commands automatically registered by [`crate::TenantedServiceProvider`]:
 //! - `tenant:create <tenant>` — Provision and migrate a new tenant database
-//! - `tenant:migrate [tenant] [--all]` — Run pending migrations for one or all discovered tenants
+//! - `tenant:migrate [tenant] [--all] [--continue-on-error]` — Run pending migrations for one or all discovered tenants
 //! - `tenant:list` — List discovered and currently open tenants with LRU pool stats
 //! - `tenant:evict [tenant] [--all]` — Close and evict one or all open tenant connection pools
 //! - `tenant:delete <tenant> --force` — Evict and delete a tenant database
@@ -50,26 +50,48 @@ pub struct TenantMigrateCommand {
     /// Migrate all discovered tenants.
     #[arg(long)]
     pub all: bool,
+    /// Continue migrating remaining tenants if one fails (use with `--all`).
+    #[arg(long)]
+    pub continue_on_error: bool,
 }
 
 #[laravel::console::command]
 impl TenantMigrateCommand {
     async fn handle(self, console: &mut Console, tenants: Inject<TenantManager>) -> laravel::Result<()> {
         if self.all {
-            let results = tenants.migrate_all().await?;
-            if results.is_empty() {
+            let report = tenants.migrate_all_report(self.continue_on_error).await?;
+            if report.is_empty() {
                 console.line("No tenants discovered to migrate.");
                 return Ok(());
             }
-            for (tid, applied) in &results {
-                if applied.is_empty() {
-                    console.line(format!("  {tid}: up to date"));
-                } else {
-                    console.line(format!("  {tid}: applied {}", applied.join(", ")));
+            let mut succeeded = 0usize;
+            let mut failed = Vec::new();
+            for (tid, outcome) in &report {
+                match outcome {
+                    Ok(applied) => {
+                        succeeded += 1;
+                        if applied.is_empty() {
+                            console.line(format!("  {tid}: up to date"));
+                        } else {
+                            console.line(format!("  {tid}: applied {}", applied.join(", ")));
+                        }
+                    }
+                    Err(err) => {
+                        console.error(format!("  {tid}: FAILED ({err})"));
+                        failed.push(tid.as_str());
+                    }
                 }
             }
-            console.success(format!("Migrated {} tenant(s).", results.len()));
-            return Ok(());
+            if failed.is_empty() {
+                console.success(format!("Migrated {succeeded} tenant(s)."));
+                return Ok(());
+            }
+            return Err(laravel::Error::msg(format!(
+                "Migrated {succeeded}/{} tenant(s); {} failed ({})",
+                report.len(),
+                failed.len(),
+                failed.join(", "),
+            )));
         }
 
         let Some(tid) = self.tenant else {
@@ -99,7 +121,7 @@ pub struct TenantListCommand;
 #[laravel::console::command]
 impl TenantListCommand {
     async fn handle(self, console: &mut Console, tenants: Inject<TenantManager>) -> laravel::Result<()> {
-        let discovered = tenants.list_tenants()?;
+        let discovered = tenants.list_tenants_async().await?;
         let stats = tenants.stats();
         console.line(format!(
             "Tenants: {} discovered | Pool: {}/{} open ({} evictions)",

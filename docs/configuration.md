@@ -61,6 +61,7 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 | `alter_table` | `t.alter_table("0002_add_slug", "projects", \|table\| { ... })` | Adds a transactional Blueprint `ALTER TABLE` migration. |
 | `schema_migration` | `t.schema_migration("0003_custom", \|schema\| Box::pin(...))` | Runs arbitrary async schema builder operations inside a tenant migration. |
 | `sql_migration` | `t.sql_migration("0004_idx", "CREATE INDEX ...")` | Runs raw SQL inside a tenant migration. |
+| `create_index` | `t.create_index("0004_idx", "idx_projects_status", "projects", "status, created_at DESC")` | Adds an idempotent `CREATE INDEX IF NOT EXISTS` migration for composite or covering indexes. |
 | `migration` | `t.migration(custom_migration)` | Registers any `IntoTenantMigration` implementation. |
 | `check_exists` | `t.check_exists(\|tenant_id\| Ok(exists))` | Custom existence check (used when `auto_create(false)` for Postgres/S3/R2 backends). |
 | `discover_tenants` | `t.discover_tenants(\|\| Ok(vec![...]))` | Custom tenant discovery callback powering `tenant:list` and `tenant:migrate --all`. |

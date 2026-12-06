@@ -904,3 +904,412 @@ async fn automagic_with_tenancy_using_wires_db_cache_middleware_migrations_and_c
         .assert_successful()
         .assert_output_contains("acme");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn list_tenants_async_offloads_lister_to_blocking_pool_for_all_callers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+    let worker_tid = std::thread::current().id();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>> = Arc::new(Mutex::new(None));
+
+    let calls_cb = Arc::clone(&calls);
+    let gate_cb = Arc::clone(&gate);
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label");
+                    table.big_integer("cents");
+                })
+                .discover_tenants(move || {
+                    // Must execute on a Tokio blocking pool thread, NEVER the async worker thread.
+                    assert_ne!(
+                        std::thread::current().id(),
+                        worker_tid,
+                        "discover_tenants lister ran synchronously on the Tokio worker thread!"
+                    );
+                    if let Some(rx) = gate_cb.lock().unwrap().take() {
+                        rx.recv_timeout(Duration::from_secs(2))
+                            .expect("Tokio worker thread was blocked and could not release gate");
+                    }
+                    calls_cb.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec!["alpha".into(), "beta".into()])
+                });
+        })
+        .create();
+
+    // Helper: arm a oneshot gate that can ONLY be released if the single-threaded Tokio worker
+    // remains free to run a concurrent spawned task while the lister is blocking.
+    let arm_gate = |gate: &Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *gate.lock().unwrap() = Some(rx);
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = tx.send(());
+        });
+    };
+
+    // 1. Direct `TenantManager::list_tenants_async()`
+    arm_gate(&gate);
+    app.scope(async || -> laravel::Result<()> {
+        let mgr = laravel_tenanted::manager().await?;
+        let discovered = mgr.list_tenants_async().await?;
+        assert_eq!(discovered, vec!["alpha", "beta"]);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 2. `TenantManager::migrate_all()`
+    arm_gate(&gate);
+    app.scope(async || -> laravel::Result<()> {
+        let mgr = laravel_tenanted::manager().await?;
+        let migrated = mgr.migrate_all().await?;
+        assert_eq!(migrated.len(), 2);
+        assert_eq!(migrated[0].0, "alpha");
+        assert_eq!(migrated[1].0, "beta");
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 3. `laravel_tenanted::for_each(...)`
+    arm_gate(&gate);
+    app.scope(async || -> laravel::Result<()> {
+        let visited = Arc::new(Mutex::new(Vec::new()));
+        let visited_cb = Arc::clone(&visited);
+        laravel_tenanted::for_each(move |tid| {
+            let v = Arc::clone(&visited_cb);
+            async move {
+                v.lock().unwrap().push(tid);
+                Ok(())
+            }
+        })
+        .await?;
+        assert_eq!(*visited.lock().unwrap(), vec!["alpha", "beta"]);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 4. Artisan `tenant:list`
+    arm_gate(&gate);
+    app.command("tenant:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("2 discovered")
+        .assert_output_contains("alpha")
+        .assert_output_contains("beta");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+    // 5. Lister errors propagate cleanly through `list_tenants_async()`.
+    let err_temp = TempTenants::new();
+    let err_app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_tenancy_using(move |t| {
+            t.database(err_temp.config().url_template)
+                .discover_tenants(|| Err(laravel::Error::msg("s3 list_objects_v2 failed")));
+        })
+        .create();
+    err_app
+        .scope(async || -> laravel::Result<()> {
+            let err = laravel_tenanted::list().await.unwrap_err();
+            assert!(err.to_string().contains("s3 list_objects_v2 failed"), "got: {err}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn migrate_all_report_and_continue_on_error_cli_survive_broken_tenant() {
+    // Helper to build a v1 app (initial table) and v2 app (adds `notes` column).
+    let make_v1 = |tpl: String| {
+        laravel::Application::configure()
+            .replace_env(Env::default())
+            .with_tenancy_using(move |t| {
+                t.database(tpl).create_table("invoices", |table| {
+                    table.id();
+                    table.string("label");
+                    table.big_integer("cents");
+                });
+            })
+            .create()
+    };
+    let make_v2 = |tpl: String| {
+        laravel::Application::configure()
+            .replace_env(Env::default())
+            .with_tenancy_using(move |t| {
+                t.database(tpl)
+                    .create_table("invoices", |table| {
+                        table.id();
+                        table.string("label");
+                        table.big_integer("cents");
+                    })
+                    .alter_table("2026_04_01_add_notes", "invoices", |table| {
+                        table.string("notes").nullable();
+                    });
+            })
+            .create()
+    };
+
+    // --- Part A: `TenantManager::migrate_all_report(false)` vs `migrate_all_report(true)` ---
+    let temp_a = TempTenants::new();
+    let tpl_a = temp_a.config().url_template;
+    let app_a1 = make_v1(tpl_a.clone());
+    app_a1
+        .scope(async || -> laravel::Result<()> {
+            for tid in ["alpha", "broken", "zebra"] {
+                laravel_tenanted::create(tid).await?;
+            }
+            // Introduce a conflicting column ONLY in `broken` so the v2 alter_table migration fails.
+            laravel_tenanted::using_tenant("broken", async {
+                let conn = laravel_tenanted::connection().await?;
+                conn.query("ALTER TABLE invoices ADD COLUMN notes TEXT")
+                    .statement()
+                    .await?;
+                Ok(())
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let app_a2 = make_v2(tpl_a);
+    app_a2
+        .scope(async || -> laravel::Result<()> {
+            let mgr = laravel_tenanted::manager().await?;
+
+            // `continue_on_error = false` stops at `broken` and does NOT touch `zebra`.
+            let halt_report = mgr.migrate_all_report(false).await?;
+            assert_eq!(halt_report.len(), 2);
+            assert_eq!(halt_report[0].0, "alpha");
+            assert_eq!(
+                halt_report[0].1.as_ref().unwrap(),
+                &vec!["2026_04_01_add_notes".to_string()]
+            );
+            assert_eq!(halt_report[1].0, "broken");
+            assert!(halt_report[1].1.is_err());
+
+            // `continue_on_error = true` reports `alpha` up-to-date, `broken` failed, AND migrates `zebra`!
+            let fleet_report = mgr.migrate_all_report(true).await?;
+            assert_eq!(fleet_report.len(), 3);
+            assert_eq!(fleet_report[0].0, "alpha");
+            assert!(fleet_report[0].1.as_ref().unwrap().is_empty());
+            assert_eq!(fleet_report[1].0, "broken");
+            assert!(fleet_report[1].1.is_err());
+            assert_eq!(fleet_report[2].0, "zebra");
+            assert_eq!(
+                fleet_report[2].1.as_ref().unwrap(),
+                &vec!["2026_04_01_add_notes".to_string()]
+            );
+
+            // Verify `zebra` actually has the new `notes` column.
+            let has_notes = laravel_tenanted::using_tenant("zebra", async {
+                let conn = laravel_tenanted::connection().await?;
+                let rows = conn.query("PRAGMA table_info(invoices)").select().await?;
+                Ok(rows.iter().any(|r| {
+                    r.try_get::<String>("name")
+                        .map(|n| n == "notes")
+                        .unwrap_or(false)
+                }))
+            })
+            .await?;
+            assert!(has_notes, "expected `zebra` to receive v2 migration");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // --- Part B: Artisan `tenant:migrate --all` vs `tenant:migrate --all --continue-on-error` ---
+    let temp_b = TempTenants::new();
+    let tpl_b = temp_b.config().url_template;
+    let app_b1 = make_v1(tpl_b.clone());
+    app_b1
+        .scope(async || -> laravel::Result<()> {
+            for tid in ["alpha", "broken", "zebra"] {
+                laravel_tenanted::create(tid).await?;
+            }
+            laravel_tenanted::using_tenant("broken", async {
+                let conn = laravel_tenanted::connection().await?;
+                conn.query("ALTER TABLE invoices ADD COLUMN notes TEXT")
+                    .statement()
+                    .await?;
+                Ok(())
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let app_b2 = make_v2(tpl_b);
+
+    // Without `--continue-on-error`: halts on `broken` (never attempts `zebra`).
+    app_b2
+        .command("tenant:migrate --all")
+        .await
+        .assert_failed()
+        .assert_output_contains("alpha: applied 2026_04_01_add_notes")
+        .assert_error_output_contains("broken: FAILED");
+
+    // With `--continue-on-error`: migrates `zebra` despite `broken` failing, prints full summary,
+    // and still returns a non-zero error exit code!
+    app_b2
+        .command("tenant:migrate --all --continue-on-error")
+        .await
+        .assert_failed()
+        .assert_output_contains("alpha: up to date")
+        .assert_error_output_contains("broken: FAILED")
+        .assert_output_contains("zebra: applied 2026_04_01_add_notes")
+        .assert_error_output_contains("Migrated 2/3 tenant(s); 1 failed (broken)");
+
+    // Confirm `zebra` was upgraded on disk.
+    app_b2
+        .scope(async || -> laravel::Result<()> {
+            let has_notes = laravel_tenanted::using_tenant("zebra", async {
+                let conn = laravel_tenanted::connection().await?;
+                let rows = conn.query("PRAGMA table_info(invoices)").select().await?;
+                Ok(rows.iter().any(|r| {
+                    r.try_get::<String>("name")
+                        .map(|n| n == "notes")
+                        .unwrap_or(false)
+                }))
+            })
+            .await?;
+            assert!(has_notes, "expected `zebra` to be migrated via --continue-on-error");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn create_index_builder_helper_creates_idempotent_covering_index() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label");
+                    table.big_integer("cents");
+                })
+                .create_index(
+                    "2026_04_02_000001_idx_invoices_label_cents",
+                    "idx_invoices_label_cents",
+                    "invoices",
+                    "label, cents DESC",
+                );
+        })
+        .create();
+
+    app.scope(async || -> laravel::Result<()> {
+        laravel_tenanted::create("acme").await?;
+
+        // Verify the index exists in sqlite_master and migration was recorded cleanly.
+        let (idx_table, idx_sql, mig_recorded) = laravel_tenanted::using_tenant("acme", async {
+            let conn = laravel_tenanted::connection().await?;
+            let idx_rows = conn
+                .query(
+                    "SELECT tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_invoices_label_cents'",
+                )
+                .select()
+                .await?;
+            assert_eq!(idx_rows.len(), 1, "expected covering index to exist");
+            let tbl: String = idx_rows[0].try_get("tbl_name")?;
+            let sql: String = idx_rows[0].try_get("sql")?;
+
+            let mig_rows = conn
+                .query(
+                    "SELECT migration FROM migrations WHERE migration = '2026_04_02_000001_idx_invoices_label_cents'",
+                )
+                .select()
+                .await?;
+            Ok((tbl, sql, mig_rows.len() == 1))
+        })
+        .await?;
+
+        assert_eq!(idx_table, "invoices");
+        assert!(
+            idx_sql.contains("label, cents DESC"),
+            "unexpected index SQL: {idx_sql}"
+        );
+        assert!(mig_recorded, "expected create_index migration in `migrations` table");
+
+        // Re-migrating is a no-op.
+        let second = laravel_tenanted::migrate("acme").await?;
+        assert!(second.is_empty());
+
+        // Even if the index already existed on disk before a new migration name ran,
+        // `CREATE INDEX IF NOT EXISTS` succeeds idempotently!
+        let existing_idx_temp = TempTenants::new();
+        let existing_tpl = existing_idx_temp.config().url_template;
+        let app_v1 = laravel::Application::configure()
+            .replace_env(Env::default())
+            .with_tenancy_using(move |t| {
+                t.database(existing_tpl).create_table("invoices", |table| {
+                    table.id();
+                    table.string("label");
+                    table.big_integer("cents");
+                });
+            })
+            .create();
+        app_v1
+            .scope(async || -> laravel::Result<()> {
+                laravel_tenanted::create("preexisting").await?;
+                laravel_tenanted::using_tenant("preexisting", async {
+                    let conn = laravel_tenanted::connection().await?;
+                    conn.query("CREATE INDEX idx_invoices_label_cents ON invoices (label, cents DESC)")
+                        .statement()
+                        .await?;
+                    Ok(())
+                })
+                .await?;
+                Ok(())
+            })
+            .await?;
+
+        let existing_tpl2 = existing_idx_temp.config().url_template;
+        let app_v2 = laravel::Application::configure()
+            .replace_env(Env::default())
+            .with_tenancy_using(move |t| {
+                t.database(existing_tpl2)
+                    .create_table("invoices", |table| {
+                        table.id();
+                        table.string("label");
+                        table.big_integer("cents");
+                    })
+                    .create_index(
+                        "2026_04_02_000001_idx_invoices_label_cents",
+                        "idx_invoices_label_cents",
+                        "invoices",
+                        "label, cents DESC",
+                    );
+            })
+            .create();
+        app_v2
+            .scope(async || -> laravel::Result<()> {
+                let applied = laravel_tenanted::migrate("preexisting").await?;
+                assert_eq!(applied, vec!["2026_04_02_000001_idx_invoices_label_cents"]);
+                Ok(())
+            })
+            .await?;
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
