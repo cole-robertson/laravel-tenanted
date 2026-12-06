@@ -2,6 +2,22 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.2.4] - 2026-12-06
+
+### Added
+- **Non-blocking `TenantManager::list_tenants_async()`**: offloads custom `discover_tenants` hooks (e.g. S3/R2 tenant listing) onto Tokio's blocking pool so async workers are never stalled.
+- **Fleet-safe migrations (`migrate_all_report(continue_on_error)` & `tenant:migrate --all --continue-on-error`)**: continues migrating remaining tenants when a single tenant fails, printing a per-tenant summary and returning a combined error if any tenant failed.
+- **`TenancyBuilder::create_index(...)` & `TenantConfig::create_index(...)`**: idempotent `CREATE INDEX IF NOT EXISTS` migration helper for composite and covering SQLite indexes.
+- **Automated CI & release pipeline**: added MySQL-only feature check, doctests, and one-tag automated crates.io + GitHub Releases workflow.
+
+### Fixed
+- Updated stale `laravel_rust_litebucket::` doc references to `laravel_litebucket::` and clarified `laravel_tenanted::connection().await?` usage inside `using_tenant` / `run` blocks.
+
+## [0.2.0 - 0.2.3] - 2026-12-05
+
+### Added & Hardened
+- Upgraded to `laravel-rust 0.2` (Rust 2024 edition), added non-blocking `exists_async` / `delete_fn` offload onto `spawn_blocking`, single-flight cold opens, and companion `laravel-litebucket` 1-line `t.litebucket()` integration.
+
 ## [0.1.3] - 2026-12-03
 
 ### Added

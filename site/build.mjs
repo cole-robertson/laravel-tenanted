@@ -13,7 +13,7 @@ const root = join(here, '..');
 const dist = join(here, 'dist');
 
 const SITE = 'https://tenanted.dev';
-const VERSION = '0.2.1';
+const VERSION = '0.2.4';
 const LINKS = {
   demo: 'https://demo.tenanted.dev/login',
   github: 'https://github.com/cole-robertson/laravel-tenanted',
