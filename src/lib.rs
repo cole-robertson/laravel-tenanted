@@ -20,11 +20,7 @@
 //!
 //! laravel::Application::configure()
 //!     .with_tenancy()
-//!     .with_routing(|routing, _| {
-//!         routing.routes(|route| {
-//!             route.get("/invoices", list_invoices);
-//!         });
-//!     })
+//!     .with_routing(...)
 //!     .run()
 //! ```
 //!
@@ -37,33 +33,15 @@
 //! laravel::Application::configure()
 //!     .with_tenancy_using(|t| {
 //!         t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
+//!             .authorize_tenant(async |req, tenant| { ... })
 //!             .create_table("invoices", |table| {
 //!                 table.id();
 //!                 table.string("label").unique();
 //!                 table.big_integer("cents");
 //!             });
 //!     })
-//!     .with_routing(|routing, _| {
-//!         routing.routes(|route| {
-//!             route.get("/invoices", list_invoices);
-//!         });
-//!     })
+//!     .with_routing(...)
 //!     .run()
-//! ```
-//!
-//! Inside any route, job, or [`using_tenant`] scope, write completely normal `laravel-rust` code:
-//!
-//! ```rust,ignore
-//! use laravel::http::Json;
-//! use laravel::model::model;
-//! use laravel_tenanted::Tenant;
-//!
-//! #[model]
-//! pub struct Invoice { pub id: i64, pub label: String, pub cents: i64 }
-//!
-//! async fn list_invoices(_tenant: Tenant) -> laravel::Result<Json<Vec<Invoice>>> {
-//!     Ok(Json(Invoice::query().get().await?))
-//! }
 //! ```
 
 pub mod broadcast;
@@ -82,11 +60,13 @@ pub mod storage;
 pub mod testing;
 
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::Arc;
 
+use laravel::context::Context;
 use laravel::db::{AnyConnection, Builder};
 
-pub use broadcast::TenantedChannelsExt;
+pub use broadcast::{TenantedBroadcastMiddleware, TenantedChannelsExt};
 pub use builder::{TenancyBuilder, WithTenancy};
 pub use cache::{TenantedCache, TenantedCacheSettings, TenantedCacheStore};
 pub use commands::{
@@ -97,20 +77,66 @@ pub use config::{
     IntoTenantMigration, MigrationFn, MigrationFuture, TenantConfig, TenantDeleteFn,
     TenantExistsFn, TenantListerFn, TenantMigration, TenantPoolStats,
 };
-pub use error::{NO_TENANT_CONNECTION, TenantedError, sanitize_tenant_id};
+pub use error::{
+    NO_TENANT_CONNECTION, RESERVED_TENANT_IDS, TenantedError, sanitize_tenant_id,
+};
 pub use events::{
     TenantCreated, TenantDeleted, TenantEntered, TenantEvicted, TenantExited, TenantMigrated,
 };
 pub use extract::Tenant;
-pub use manager::{TenantManager, global_manager, set_global_manager};
+pub use manager::{TenantManager, active_tenant_checked, global_manager, set_global_manager};
 pub use middleware::{
     IntoTenantAuthorizer, RequestTenantResolver, ResolveTenantMiddleware, TenantAuthDecision,
     TenantAuthFuture, TenantAuthOutcome, TenantAuthPolicy, TenantAuthorizer, TenantAuthorizerFn,
-    TenantResolverTrust,
+    TenantResolverTrust, clear_tenant_session, clear_tenant_session_key, switch_tenant_session,
+    switch_tenant_session_key,
 };
 pub use provider::TenantedServiceProvider;
-pub use queue::TenantQueueMiddleware;
+pub use queue::{TenantQueueMiddleware, run_in_job_tenant, run_in_job_tenant_existing};
 pub use storage::TenantedStorage;
+
+fn runtime_handles() -> Option<provider::TenantedRuntimeHandles> {
+    if Context::current().is_some() {
+        laravel::config()
+            .get::<provider::TenantedRuntimeHandles>()
+            .cloned()
+    } else {
+        None
+    }
+}
+
+fn resolved_context_key() -> String {
+    if let Some(h) = runtime_handles() {
+        return h.context_key;
+    }
+    global_manager()
+        .map(|m| m.config.context_key.clone())
+        .unwrap_or_else(|| "tenant".into())
+}
+
+fn resolved_connection_prefix() -> String {
+    if let Some(h) = runtime_handles() {
+        return h.connection_prefix;
+    }
+    global_manager()
+        .map(|m| m.config.connection_prefix.clone())
+        .unwrap_or_else(|| "tenant_".into())
+}
+
+fn resolved_storage_settings() -> (String, String, bool) {
+    if let Some(h) = runtime_handles() {
+        return (h.context_key, h.storage_prefix, h.allow_public_disk);
+    }
+    global_manager()
+        .map(|m| {
+            (
+                m.config.context_key.clone(),
+                m.config.storage_prefix.clone(),
+                m.config.allow_public_disk,
+            )
+        })
+        .unwrap_or_else(|| ("tenant".into(), "tenants".into(), false))
+}
 
 /// Resolve the active [`TenantManager`] from the current `laravel::Application` container (or
 /// fallback global manager).
@@ -122,12 +148,6 @@ pub async fn manager() -> laravel::Result<Arc<TenantManager>> {
 /// configured tenant authorization policy (`.authorize_tenant(...)`, `.allow_public_tenants()`,
 /// or `.session(...)` + `.trust_signed_session()`), executing on the central/landlord connection
 /// BEFORE opening the target tenant's database.
-///
-/// - Returns `Ok(None)` when authorized.
-/// - Returns `Ok(Some(response))` when the authorizer short-circuited with a custom response.
-/// - Returns `Err(TenantedError::UnauthorizedTenant)` (`404`) when denied.
-/// - Returns `Err(TenantedError::MissingTenantAuthorizer)` (`500`) when no authorizer,
-///   `allow_public_tenants()`, or trusted signed session was configured (fail-closed).
 pub async fn authorize_request(
     request: &laravel::http::Request,
     tenant: &str,
@@ -137,11 +157,9 @@ pub async fn authorize_request(
 }
 
 /// Return the validated tenant ID active in the current scope (or `None` when outside a tenant
-/// scope or inside [`without_tenant`]).
+/// scope, inside [`without_tenant`], or if `CURRENT_TENANT` and `laravel::context` disagree).
 pub fn current() -> Option<String> {
-    let key = global_manager()
-        .map(|m| m.config.context_key.clone())
-        .unwrap_or_else(|| "tenant".into());
+    let key = resolved_context_key();
     manager::active_tenant(&key)
 }
 
@@ -155,22 +173,23 @@ pub fn is_active() -> bool {
     current().is_some()
 }
 
-/// Return the currently active tenant ID, or fail with [`TenantedError::NoTenant`].
+/// Return the currently active tenant ID, or fail with [`TenantedError::NoTenant`] (or
+/// [`TenantedError::TenantContextMismatch`] if task-local and `laravel::context` disagree).
 pub fn require() -> laravel::Result<String> {
-    current().ok_or_else(|| TenantedError::NoTenant.into())
+    let key = resolved_context_key();
+    Ok(manager::active_tenant_checked(&key)?.ok_or(TenantedError::NoTenant)?)
 }
 
 /// Return the currently active tenant ID as a typed `Result<String, TenantedError>`.
 pub fn id() -> Result<String, TenantedError> {
-    current().ok_or(TenantedError::NoTenant)
+    let key = resolved_context_key();
+    manager::active_tenant_checked(&key)?.ok_or(TenantedError::NoTenant)
 }
 
 /// Return the `DatabaseManager` connection name for the active tenant (e.g. `"tenant_acme"`).
 pub fn connection_name() -> Option<String> {
     let tid = current()?;
-    let prefix = global_manager()
-        .map(|m| m.config.connection_prefix.clone())
-        .unwrap_or_else(|| "tenant_".into());
+    let prefix = resolved_connection_prefix();
     Some(format!("{prefix}{tid}"))
 }
 
@@ -181,22 +200,22 @@ pub fn current_connection_name() -> Option<String> {
 
 /// Run an async block strictly scoped to one validated tenant — exact Rust equivalent of
 /// Rails' `ApplicationRecord.with_tenant("acme") { ... }`.
-///
-/// Inside `fut`, `laravel::db::using_connection`, `laravel::context`, and lifecycle events are
-/// all automatically configured so vanilla `Model::query()`, `create!(...)`, `db::table(...)`,
-/// `db::query!(...)`, `db::transaction(...)`, `laravel::cache`, and `laravel::queue` all target
-/// `tenant_id`.
-///
-/// When you need a direct `laravel::db::AnyConnection` handle inside `fut` (for example, for raw
-/// SQL or schema inspection), call [`connection`] (`laravel_tenanted::connection().await?`) rather
-/// than `laravel::db::connection("tenant")`, because tenant pools are registered dynamically under
-/// `tenant_<id>` rather than a static `"tenant"` connection name.
 pub async fn run<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>>,
 {
     let mgr = manager::resolve_manager().await?;
     mgr.run(tenant_id, fut).await
+}
+
+/// Run an async block strictly scoped to an **already existing** tenant, NEVER auto-creating a
+/// missing/deleted tenant database.
+pub async fn run_existing<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    let mgr = manager::resolve_manager().await?;
+    mgr.run_existing(tenant_id, fut).await
 }
 
 /// Alias for [`run`] matching Rails' `with_tenant`.
@@ -208,10 +227,6 @@ where
 }
 
 /// Alias for [`run`] matching `laravel::db::using_connection`.
-///
-/// Inside the block, use normal `#[model]` / `laravel::db::table(...)` / `laravel::db::query!(...)`
-/// calls, or call [`connection`] (`laravel_tenanted::connection().await?`) whenever you need an
-/// explicit `AnyConnection` handle (do not call `laravel::db::connection("tenant")`).
 pub async fn using_tenant<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>>,
@@ -221,7 +236,6 @@ where
 
 /// Temporarily execute `fut` outside any tenant scope on the central (shared) database —
 /// exact sibling of `laravel::model::without_events` and Rails' `without_tenant`.
-/// Restores the surrounding tenant scope cleanly on exit.
 pub async fn without_tenant<F, T>(fut: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>>,
@@ -246,14 +260,76 @@ where
     without_tenant(fut).await
 }
 
-/// Obtain the native `laravel::db::AnyConnection` for the currently active tenant (or fail with
-/// [`TenantedError::NoTenant`]).
+/// Spawn a background Tokio task pinned to the currently active tenant, carrying `CURRENT_TENANT`,
+/// `db.using_connection`, `laravel::context`, and an in-flight pin until the task completes so LRU
+/// eviction and `delete()` never pull the pool out from underneath it.
+pub async fn spawn<F, T>(fut: F) -> laravel::Result<tokio::task::JoinHandle<T>>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let mgr = manager::resolve_manager().await?;
+    mgr.spawn_for_current(fut)
+}
+
+/// Tenant-scoped memoization helper wrapping `laravel::once_for`, keying each memo by the active
+/// tenant ID (or `None` when outside a tenant scope) so switching tenants inside a single
+/// `Context` (such as [`for_each`]) NEVER leaks Tenant A's memoized value into Tenant B.
 ///
-/// Prefer this over `laravel::db::connection("tenant")` inside [`using_tenant`] / [`run`] blocks
-/// or tenant HTTP handlers, since each tenant's pool is registered dynamically as `tenant_<id>`.
+/// > **Upstream `laravel-rust 0.2.0` note**: `Context::memos()` is `pub(crate)` in `laravel-rust`
+/// > `0.2.0`, so raw `laravel::once()` and `laravel::cache::memo()` cannot be automatically
+/// > cleared when switching tenants inside the same `Context`. Use `laravel_tenanted::once` /
+/// > `laravel_tenanted::once_for` for any tenant-dependent memoized computation!
+#[track_caller]
+pub fn once<F, Fut, T>(compute: F) -> impl Future<Output = laravel::Result<T>>
+where
+    F: FnOnce() -> Fut + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Clone + Send + Sync + 'static,
+{
+    const {
+        assert!(
+            size_of::<F>() == 0,
+            "the closure given to `laravel_tenanted::once` cannot capture variables; pass them as `once_for`'s key"
+        );
+    };
+    async move {
+        let key = resolved_context_key();
+        let tenant = manager::active_tenant_checked(&key)?;
+        Ok(laravel::once_for(tenant, move |_tenant| compute()).await)
+    }
+}
+
+/// Tenant-scoped keyed memoization helper wrapping `laravel::once_for`, keying each memo by
+/// `(active_tenant, key)` so switching tenants inside one `Context` never leaks memoized values
+/// across tenants.
+#[track_caller]
+pub fn once_for<K, F, Fut, T>(key: K, compute: F) -> impl Future<Output = laravel::Result<T>>
+where
+    K: Hash,
+    F: FnOnce(K) -> Fut + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Clone + Send + Sync + 'static,
+{
+    const {
+        assert!(
+            size_of::<F>() == 0,
+            "the closure given to `laravel_tenanted::once_for` cannot capture variables; pass them in the key"
+        );
+    };
+    async move {
+        let ctx_key = resolved_context_key();
+        let tenant = manager::active_tenant_checked(&ctx_key)?;
+        Ok(laravel::once_for((tenant, key), move |(_tenant, k)| compute(k)).await)
+    }
+}
+
+/// Obtain the native `laravel::db::AnyConnection` for the currently active tenant (or fail with
+/// [`TenantedError::NoTenant`] / [`TenantedError::TenantContextMismatch`]).
 pub async fn connection() -> laravel::Result<AnyConnection> {
     let mgr = manager::resolve_manager().await?;
-    let tid = manager::active_tenant(&mgr.config.context_key).ok_or(TenantedError::NoTenant)?;
+    let tid = manager::active_tenant_checked(&mgr.config.context_key)?
+        .ok_or(TenantedError::NoTenant)?;
     mgr.connection(&tid).await
 }
 
@@ -263,21 +339,28 @@ pub async fn table(name: impl Into<String>) -> laravel::Result<Builder> {
     Ok(conn.table(name.into()))
 }
 
-/// Return a tenant-scoped cache wrapper around the application's default cache store.
+/// Return a tenant-scoped cache wrapper around the application's default cache store, resolving
+/// this `Application`'s epoch table and custom `context_key` even when `install_global` is `false`.
 /// Fails closed with [`TenantedError::NoTenant`] if no tenant is active.
 pub fn cache() -> laravel::Result<TenantedCache> {
     let repo = laravel::cache::manager().default_store()?;
-    if let Some(mgr) = global_manager() {
+    if let Some(h) = runtime_handles() {
+        TenantedCache::for_current_with_epochs(repo, &h.context_key, h.cache_epochs)
+    } else if let Some(mgr) = global_manager() {
         TenantedCache::for_current_with_epochs(repo, &mgr.config.context_key, mgr.cache_epochs())
     } else {
         TenantedCache::for_current(repo, "tenant")
     }
 }
 
-/// Return a tenant-scoped cache wrapper around a named `laravel::cache` store (e.g. `"redis"`).
+/// Return a tenant-scoped cache wrapper around a named `laravel::cache` store (e.g. `"redis"`),
+/// resolving this `Application`'s epoch table and custom `context_key` even when `install_global`
+/// is `false`.
 pub fn cache_store(store_name: &str) -> laravel::Result<TenantedCache> {
     let repo = laravel::cache::store(store_name)?;
-    if let Some(mgr) = global_manager() {
+    if let Some(h) = runtime_handles() {
+        TenantedCache::for_current_with_epochs(repo, &h.context_key, h.cache_epochs)
+    } else if let Some(mgr) = global_manager() {
         TenantedCache::for_current_with_epochs(repo, &mgr.config.context_key, mgr.cache_epochs())
     } else {
         TenantedCache::for_current(repo, "tenant")
@@ -285,35 +368,20 @@ pub fn cache_store(store_name: &str) -> laravel::Result<TenantedCache> {
 }
 
 /// Return a tenant-scoped storage wrapper around the application's default `laravel::storage::Disk`
-/// (automatically prefixing all paths with `{storage_prefix}/{id}/` and rejecting path traversal).
-/// Fails closed with [`TenantedError::NoTenant`] if no tenant is active.
+/// (automatically prefixing all paths with `{storage_prefix}/{id}/`, enforcing local symlink
+/// containment, and refusing publicly-mounted disks unless opted in).
 pub fn storage() -> laravel::Result<TenantedStorage> {
-    let disk = laravel::storage::default_disk()?;
-    let (key, prefix) = global_manager()
-        .map(|m| {
-            (
-                m.config.context_key.clone(),
-                m.config.storage_prefix.clone(),
-            )
-        })
-        .unwrap_or_else(|| ("tenant".into(), "tenants".into()));
-    TenantedStorage::for_current(disk, &key, &prefix)
+    let default_name = laravel::config().filesystems.default.clone();
+    storage_disk(&default_name)
 }
 
 /// Return a tenant-scoped storage wrapper around a named `laravel::storage::Disk` (e.g. `"s3"`,
-/// `"public"`, `"local"`, or `"laravel_cloud"`), automatically prefixing all paths with
-/// `{storage_prefix}/{id}/` and rejecting path traversal.
+/// `"local"`, or `"laravel_cloud"`), automatically prefixing all paths with
+/// `{storage_prefix}/{id}/`, enforcing local symlink containment, and refusing `"public"` /
+/// publicly-mounted local disks unless `.allow_public_disk()` was configured.
 pub fn storage_disk(disk_name: &str) -> laravel::Result<TenantedStorage> {
-    let disk = laravel::storage::disk(disk_name)?;
-    let (key, prefix) = global_manager()
-        .map(|m| {
-            (
-                m.config.context_key.clone(),
-                m.config.storage_prefix.clone(),
-            )
-        })
-        .unwrap_or_else(|| ("tenant".into(), "tenants".into()));
-    TenantedStorage::for_current(disk, &key, &prefix)
+    let (key, prefix, allow_public) = resolved_storage_settings();
+    TenantedStorage::for_current_named_disk(disk_name, &key, prefix, allow_public)
 }
 
 /// Explicitly provision and migrate a new tenant database.
@@ -325,7 +393,7 @@ pub async fn create(tenant_id: &str) -> laravel::Result<AnyConnection> {
 /// Check whether `tenant_id` already exists.
 pub async fn exists(tenant_id: &str) -> laravel::Result<bool> {
     let mgr = manager::resolve_manager().await?;
-    mgr.exists(tenant_id)
+    mgr.exists_async(tenant_id).await
 }
 
 /// Run pending migrations on `tenant_id`.
@@ -341,7 +409,6 @@ pub async fn migrate_all() -> laravel::Result<Vec<(String, Vec<String>)>> {
 }
 
 /// Run pending migrations across all discovered tenants and return per-tenant outcomes.
-/// Pass `continue_on_error = true` so one broken tenant never halts a fleet rollout.
 pub async fn migrate_all_report(
     continue_on_error: bool,
 ) -> laravel::Result<Vec<(String, laravel::Result<Vec<String>>)>> {

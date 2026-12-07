@@ -3,9 +3,10 @@
 //! ```rust,ignore
 //! use laravel_tenanted::WithTenancy;
 //!
-//! // Zero-config (1 line!): reads env vars / APP_URL, enables fail-closed `require_tenant()`,
-//! // registers `ResolveTenantMiddleware` + `TrustHosts`, sets up `"tenanted"` cache, and
-//! // registers all 5 `tenant:*` Artisan commands:
+//! // Zero-config (1 line!): reads env vars / APP_URL inside ServiceProvider::config (after `.env`
+//! // loads), enables fail-closed `require_tenant()`, hardens Reverb, pins central DB for
+//! // queue/session/cache, registers `ResolveTenantMiddleware` + `TrustHosts`, sets up `"tenanted"`
+//! // cache, and registers all 5 `tenant:*` Artisan commands:
 //! laravel::Application::configure()
 //!     .with_tenancy()
 //!     .with_routing(...)
@@ -15,7 +16,7 @@
 //! laravel::Application::configure()
 //!     .with_tenancy_using(|t| {
 //!         t.subdomain("myapp.com")
-//!             .auto_create(false)
+//!             .authorize_tenant(|req, tenant| async move { ... })
 //!             .create_table("invoices", |table| {
 //!                 table.id();
 //!                 table.string("label").unique();
@@ -28,32 +29,43 @@
 
 use std::sync::Arc;
 
-use laravel::config::cache::StoreConfig;
+use laravel::config::reverb::ClientEvents;
 use laravel::db::AnyTransaction;
 use laravel::db::schema::Blueprint;
 use laravel::foundation::ApplicationBuilder;
 
-use crate::cache::TenantedCacheSettings;
 use crate::config::{IntoTenantMigration, MigrationFuture, TenantConfig};
 use crate::middleware::{IntoTenantAuthorizer, ResolveTenantMiddleware, TenantAuthorizer};
-use crate::provider::{MiddlewareTarget, TenantedServiceProvider};
+use crate::provider::{
+    EnvFieldOverrides, MiddlewareTarget, TenantedRuntimeHandles, TenantedServiceProvider,
+    configure_tenanted_cache, harden_reverb_config, infer_base_domain_from_url,
+    pin_central_framework_connections,
+};
 
 /// Ergonomic fluent builder passed to [`WithTenancy::with_tenancy_using`].
 ///
-/// Starts pre-populated with safe env-driven defaults (`TenantConfig::from_env()`):
+/// Unset options resolve lazily from `laravel::config::Env` inside
+/// [`TenantedServiceProvider::config`] (after `.env` and test `.with_env()` / `.replace_env()`
+/// overrides have loaded):
 /// - `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` (or `TENANT_DATABASE_URL`)
-/// - Fail-closed `require_tenant()` enabled by default
-/// - `ResolveTenantMiddleware` auto-wired (subdomain from `TENANT_BASE_DOMAIN` / `APP_URL` +
-///   `X-Tenant-ID` header fallback, ignoring `www`/`api`/`admin`, optional so public routes work)
-/// - `"tenanted"` cache store auto-registered and set as default cache store
+/// - Fail-closed `require_tenant()` enabled by default (`auto_create = false` in all non-dev envs)
+/// - `ResolveTenantMiddleware` auto-wired (subdomain from `TENANT_BASE_DOMAIN` / `APP_URL`,
+///   ignoring `www`/`api`/`admin`, optional so public routes work)
+/// - Reverb hardened (`ClientEvents::None` + narrowed `allowed_origins`)
+/// - Central DB auto-pinned for `config.queue`, `config.session`, and `config.cache` DB drivers
+/// - `"tenanted"` cache store auto-registered (wrapping any configured external store) and set as
+///   default, alongside non-tenanted `"central"` / `"landlord"` stores
 /// - All 5 `tenant:*` Artisan commands auto-registered
 pub struct TenancyBuilder {
     config: TenantConfig,
+    env_overrides: EnvFieldOverrides,
     middleware: Option<ResolveTenantMiddleware>,
     middleware_target: MiddlewareTarget,
     authorizer: Option<Arc<dyn TenantAuthorizer>>,
     allow_public_tenants: bool,
     trust_signed_session: bool,
+    reverb_client_events: Option<ClientEvents>,
+    allow_wildcard_reverb_origins: bool,
     auto_cache: bool,
     set_default_cache: bool,
     allow_untenanted_cache: bool,
@@ -69,49 +81,20 @@ impl Default for TenancyBuilder {
 }
 
 impl TenancyBuilder {
-    /// Start with env-driven defaults (`TenantConfig::from_env()`).
+    /// Start with env-driven defaults resolved inside [`TenantedServiceProvider::config`] from
+    /// `laravel::config::Env` (so `.env` and `.with_env()` / `.replace_env()` are honored).
     pub fn from_env() -> Self {
         let config = TenantConfig::from_env();
-        // `TENANT_HEADER` explicitly set -> use it (empty `""` disables header resolution).
-        // When `TENANT_BASE_DOMAIN` (or `APP_URL`) provides subdomain resolution, default to
-        // subdomain-only (`header_name = None`) unless `TENANT_HEADER` is explicitly opted in,
-        // preventing untrusted `X-Tenant-ID` spoofing on apex or ignored subdomains.
-        let explicit_header = std::env::var("TENANT_HEADER").ok().map(|val| {
-            let trimmed = val.trim().to_ascii_lowercase();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        });
-        let base_domain = std::env::var("TENANT_BASE_DOMAIN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(infer_base_domain_from_app_url);
-
-        let mw = match base_domain {
-            Some(domain) => {
-                let mut m = ResolveTenantMiddleware::with_subdomain(domain)
-                    .ignore_subdomains(["www", "api", "admin"])
-                    .optional();
-                if let Some(opt_h) = explicit_header {
-                    m.header_name = opt_h;
-                }
-                m
-            }
-            None => match explicit_header.unwrap_or_else(|| Some("x-tenant-id".into())) {
-                Some(h) => ResolveTenantMiddleware::with_header(h).optional(),
-                None => ResolveTenantMiddleware::default().subdomain_only().optional(),
-            },
-        };
-
         Self {
             config,
-            middleware: Some(mw),
+            env_overrides: EnvFieldOverrides::default(),
+            middleware: None,
             middleware_target: MiddlewareTarget::Global,
             authorizer: None,
             allow_public_tenants: false,
             trust_signed_session: false,
+            reverb_client_events: None,
+            allow_wildcard_reverb_origins: false,
             auto_cache: true,
             set_default_cache: true,
             allow_untenanted_cache: false,
@@ -124,6 +107,7 @@ impl TenancyBuilder {
     /// Override the database URL template (must contain `{tenant}` or `%{tenant}`).
     pub fn database(&mut self, url_template: impl Into<String>) -> &mut Self {
         self.config.url_template = url_template.into();
+        self.env_overrides.url_template = true;
         self
     }
 
@@ -135,30 +119,41 @@ impl TenancyBuilder {
     /// Set the central (shared / non-tenanted) database connection name.
     pub fn central_connection(&mut self, name: impl Into<String>) -> &mut Self {
         self.config.landlord_connection = Some(name.into());
+        self.env_overrides.landlord_connection = true;
         self
     }
 
     /// Enable or disable fail-closed mode (enabled by default).
     pub fn require_tenant(&mut self, enabled: bool) -> &mut Self {
         self.config.require_tenant = enabled;
+        self.env_overrides.require_tenant = true;
         self
+    }
+
+    /// Explicitly opt out of fail-closed default DB connection mode so queries outside a tenant
+    /// scope fall back to the central/landlord database.
+    pub fn allow_landlord_fallback(&mut self) -> &mut Self {
+        self.require_tenant(false)
     }
 
     /// Control whether unknown tenants are created lazily (`true`) or rejected with `404` (`false`).
     pub fn auto_create(&mut self, enabled: bool) -> &mut Self {
         self.config.auto_create = enabled;
+        self.env_overrides.auto_create = true;
         self
     }
 
     /// Set the maximum number of open tenant connection pools kept in the LRU cache (default `64`).
     pub fn max_open_tenants(&mut self, max: usize) -> &mut Self {
         self.config.max_open_tenants = max.max(1);
+        self.env_overrides.max_open_tenants = true;
         self
     }
 
     /// Set the maximum sqlx connections per open tenant pool (default `4`).
     pub fn max_connections_per_tenant(&mut self, max: u32) -> &mut Self {
         self.config.max_connections_per_tenant = max.max(1);
+        self.env_overrides.max_connections_per_tenant = true;
         self
     }
 
@@ -170,14 +165,18 @@ impl TenancyBuilder {
                 .ignore_subdomains(["www", "api", "admin"])
                 .optional(),
         );
+        self.env_overrides.middleware = true;
         self
     }
 
     /// Explicitly opt in to an HTTP header fallback (e.g. `"x-tenant-id"`) alongside subdomain
     /// resolution (e.g. for local dev or trusted internal API gateways).
     pub fn with_header_fallback(&mut self, header_name: impl Into<String>) -> &mut Self {
+        let header = header_name.into();
         if let Some(mw) = self.middleware.take() {
-            self.middleware = Some(mw.with_header_fallback(header_name));
+            self.middleware = Some(mw.with_header_fallback(header));
+        } else {
+            self.env_overrides.header_fallback = Some(Some(header.to_ascii_lowercase()));
         }
         self
     }
@@ -187,6 +186,8 @@ impl TenancyBuilder {
     pub fn subdomain_only(&mut self) -> &mut Self {
         if let Some(mw) = self.middleware.take() {
             self.middleware = Some(mw.subdomain_only());
+        } else {
+            self.env_overrides.header_fallback = Some(None);
         }
         self
     }
@@ -194,19 +195,21 @@ impl TenancyBuilder {
     /// Resolve tenants from a specific HTTP header (e.g. `"x-tenant-id"` or `"x-workspace-id"`).
     pub fn header(&mut self, header_name: impl Into<String>) -> &mut Self {
         self.middleware = Some(ResolveTenantMiddleware::with_header(header_name).optional());
+        self.env_overrides.middleware = true;
         self
     }
 
     /// Resolve tenants from a signed Laravel session key (e.g. `"active_org"`), automatically
-    /// attaching to the `web` middleware group (after `StartSession`) — ideal for Inertia / React
-    /// org & account switchers and super-admin workspace switching!
+    /// attaching to BOTH the `web` (after `StartSession`) and `api` middleware groups so `/api/*`
+    /// routes are not left unprotected!
     ///
     /// Pair with [`.authorize_tenant(...)`](Self::authorize_tenant) so membership is re-checked on
     /// every request (revocation takes effect on the next request), or opt out explicitly with
     /// [`.trust_signed_session()`](Self::trust_signed_session).
     pub fn session(&mut self, session_key: impl Into<String>) -> &mut Self {
         self.middleware = Some(ResolveTenantMiddleware::from_session(session_key));
-        self.middleware_target = self.middleware_target.add_web();
+        self.middleware_target = MiddlewareTarget::WebAndApi;
+        self.env_overrides.middleware = true;
         self
     }
 
@@ -217,7 +220,7 @@ impl TenancyBuilder {
     /// `session`) unless you explicitly opt out with
     /// [`.allow_public_tenants()`](Self::allow_public_tenants) (or
     /// [`.trust_signed_session()`](Self::trust_signed_session) for `session`). Without one, the app
-    /// refuses to boot when `APP_ENV=production`. Denials render `404 Not Found`.
+    /// refuses to boot in production/staging environments. Denials render `404 Not Found`.
     pub fn authorize_tenant<M>(&mut self, authorizer: impl IntoTenantAuthorizer<M>) -> &mut Self {
         self.authorizer = Some(authorizer.into_tenant_authorizer());
         self
@@ -236,6 +239,42 @@ impl TenancyBuilder {
     /// until their session changes; prefer [`.authorize_tenant(...)`](Self::authorize_tenant).
     pub fn trust_signed_session(&mut self) -> &mut Self {
         self.trust_signed_session = true;
+        self
+    }
+
+    /// Override the hardened default (`ClientEvents::None`) for Reverb client events (whispers).
+    /// Note: `ClientEvents::All` is still refused at boot in production/staging environments.
+    pub fn allow_reverb_client_events(&mut self, mode: ClientEvents) -> &mut Self {
+        self.reverb_client_events = Some(mode);
+        self
+    }
+
+    /// Explicitly opt in to keeping wildcard Reverb origins (`allowed_origins: ["*"]`) in
+    /// production/staging environments.
+    pub fn allow_wildcard_reverb_origins(&mut self) -> &mut Self {
+        self.allow_wildcard_reverb_origins = true;
+        self
+    }
+
+    /// Explicitly opt in to allowing unauthenticated public broadcast channels via
+    /// [`crate::broadcast::public`] / [`crate::broadcast::public_for`] /
+    /// [`crate::broadcast::guard_channel`].
+    pub fn allow_public_broadcast_channel(&mut self) -> &mut Self {
+        self.config.allow_public_broadcast_channel = true;
+        self
+    }
+
+    /// Explicitly opt in to wrapping `"public"` or publicly-mounted local storage disks with
+    /// [`crate::TenantedStorage`].
+    pub fn allow_public_disk(&mut self) -> &mut Self {
+        self.config.allow_public_disk = true;
+        self
+    }
+
+    /// Control whether `TenantManager::delete` invokes Reverb's HTTP API to terminate active
+    /// presence connections for the deleted tenant when Reverb is configured (default `true`).
+    pub fn terminate_reverb_on_delete(&mut self, enabled: bool) -> &mut Self {
+        self.config.terminate_reverb_on_delete = enabled;
         self
     }
 
@@ -272,6 +311,7 @@ impl TenancyBuilder {
         F: Fn(&laravel::http::Request) -> Option<String> + Send + Sync + 'static,
     {
         self.middleware = Some(ResolveTenantMiddleware::custom(resolver).optional());
+        self.env_overrides.middleware = true;
         self
     }
 
@@ -281,8 +321,11 @@ impl TenancyBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let list: Vec<String> = names.into_iter().map(Into::into).collect();
         if let Some(mw) = self.middleware.take() {
-            self.middleware = Some(mw.ignore_subdomains(names));
+            self.middleware = Some(mw.ignore_subdomains(list));
+        } else {
+            self.env_overrides.ignored_subdomains = Some(list);
         }
         self
     }
@@ -292,6 +335,8 @@ impl TenancyBuilder {
     pub fn require_http_tenant(&mut self) -> &mut Self {
         if let Some(mw) = self.middleware.take() {
             self.middleware = Some(mw.required());
+        } else {
+            self.env_overrides.require_http_tenant = true;
         }
         self
     }
@@ -299,12 +344,14 @@ impl TenancyBuilder {
     /// Replace the HTTP resolution middleware completely.
     pub fn middleware(&mut self, mw: ResolveTenantMiddleware) -> &mut Self {
         self.middleware = Some(mw);
+        self.env_overrides.middleware = true;
         self
     }
 
     /// Disable automatic HTTP middleware registration (e.g. for queue-only or CLI-only workers).
     pub fn without_http_middleware(&mut self) -> &mut Self {
         self.middleware = None;
+        self.env_overrides.middleware = true;
         self
     }
 
@@ -367,15 +414,6 @@ impl TenancyBuilder {
 
     /// Add an idempotent `CREATE INDEX IF NOT EXISTS` migration for declaring composite or
     /// covering indexes per tenant.
-    ///
-    /// ```rust,ignore
-    /// t.create_index(
-    ///     "2026_04_01_000001_idx_invoices_label_cents",
-    ///     "idx_invoices_label_cents",
-    ///     "invoices",
-    ///     "label, cents",
-    /// );
-    /// ```
     pub fn create_index(
         &mut self,
         migration_name: impl Into<String>,
@@ -476,7 +514,17 @@ impl TenancyBuilder {
     }
 
     /// Direct mutable access to the underlying [`TenantConfig`] for advanced customization.
+    ///
+    /// Marks config fields as explicitly overridden so [`TenantedServiceProvider::config`] does not
+    /// overwrite direct mutations with env defaults.
     pub fn config_mut(&mut self) -> &mut TenantConfig {
+        self.env_overrides.url_template = true;
+        self.env_overrides.auto_create = true;
+        self.env_overrides.require_tenant = true;
+        self.env_overrides.max_open_tenants = true;
+        self.env_overrides.max_connections_per_tenant = true;
+        self.env_overrides.context_key = true;
+        self.env_overrides.landlord_connection = true;
         &mut self.config
     }
 
@@ -484,9 +532,12 @@ impl TenancyBuilder {
         let auto_cache = self.auto_cache;
         let set_default_cache = self.set_default_cache;
         let allow_untenanted_cache = self.allow_untenanted_cache;
-        let ctx_key = self.config.context_key.clone();
+        let reverb_client_events = self.reverb_client_events;
+        let allow_wildcard_reverb_origins = self.allow_wildcard_reverb_origins;
+        let explicit_base_domain = self.middleware.as_ref().and_then(|m| m.base_domain.clone());
+        let explicit_landlord = self.config.landlord_connection.clone();
 
-        let mut provider = TenantedServiceProvider::new(self.config);
+        let mut provider = TenantedServiceProvider::from_builder(self.config, self.env_overrides);
         if let Some(mw) = self.middleware {
             provider = provider.with_middleware(mw);
         }
@@ -499,6 +550,12 @@ impl TenancyBuilder {
         if self.trust_signed_session {
             provider = provider.trust_signed_session();
         }
+        if let Some(mode) = reverb_client_events {
+            provider = provider.allow_reverb_client_events(mode);
+        }
+        if allow_wildcard_reverb_origins {
+            provider = provider.allow_wildcard_reverb_origins();
+        }
         provider = match self.middleware_target {
             MiddlewareTarget::Global => provider,
             MiddlewareTarget::Web => provider.on_web_middleware(),
@@ -510,6 +567,11 @@ impl TenancyBuilder {
         }
         if !auto_cache {
             provider = provider.without_cache_driver();
+        } else {
+            provider = provider.set_default_cache(set_default_cache);
+            if allow_untenanted_cache {
+                provider = provider.allow_untenanted_cache();
+            }
         }
         if !self.trust_subdomain_hosts {
             provider = provider.without_auto_trust_hosts();
@@ -518,22 +580,43 @@ impl TenancyBuilder {
             provider = provider.install_global();
         }
 
-        let app = if auto_cache {
-            app.with_config(move |cfg, _env| {
-                let mut settings = TenantedCacheSettings::default().context_key(ctx_key.clone());
-                if allow_untenanted_cache {
-                    settings = settings.allow_untenanted();
+        // Re-apply central DB pinning, Reverb hardening, and tenanted cache wrapping in a
+        // `with_config` pass so any user `.with_config(...)` registered BEFORE `.with_tenancy*()`
+        // is also hardened and wrapped cleanly!
+        let app = app.with_config(move |cfg, env| {
+            let central_conn = explicit_landlord
+                .clone()
+                .or_else(|| env.get::<String>("TENANT_LANDLORD_CONNECTION").filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| cfg.database.default.clone());
+            pin_central_framework_connections(cfg, &central_conn);
+
+            let base_domain = explicit_base_domain
+                .clone()
+                .or_else(|| {
+                    env.get::<String>("TENANT_BASE_DOMAIN")
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| infer_base_domain_from_url(&cfg.app.url));
+            harden_reverb_config(
+                cfg,
+                base_domain.as_deref(),
+                reverb_client_events,
+                allow_wildcard_reverb_origins,
+            );
+
+            if auto_cache {
+                let ctx_key = cfg
+                    .get::<TenantedRuntimeHandles>()
+                    .map(|h| h.context_key.clone())
+                    .unwrap_or_else(|| "tenant".into());
+                let wrapped =
+                    configure_tenanted_cache(cfg, &ctx_key, allow_untenanted_cache, set_default_cache);
+                if let Some(mut handles) = cfg.get::<TenantedRuntimeHandles>().cloned() {
+                    handles.wrapped_cache_stores = wrapped;
+                    cfg.set(handles);
                 }
-                cfg.cache.stores.entry("tenanted".into()).or_insert_with(|| {
-                    StoreConfig::custom("tenanted").settings(settings).into()
-                });
-                if set_default_cache {
-                    cfg.cache.default = "tenanted".into();
-                }
-            })
-        } else {
-            app
-        };
+            }
+        });
 
         app.with_providers(move |providers| {
             providers.add(provider);
@@ -547,6 +630,8 @@ pub trait WithTenancy {
     /// Enable zero-config database-per-tenant support from environment variables & safe defaults:
     /// - Local SQLite (`sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` or `TENANT_DATABASE_URL`)
     /// - Fail-closed `require_tenant()` enabled
+    /// - Reverb hardened (`ClientEvents::None` + narrowed `allowed_origins`)
+    /// - Central DB auto-pinned on `config.queue`, `config.session`, and `config.cache` DB drivers
     /// - `ResolveTenantMiddleware` + `TrustHosts` auto-configured
     /// - `"tenanted"` cache driver registered and set as default
     /// - All 5 `tenant:*` Artisan commands registered
@@ -566,34 +651,5 @@ impl WithTenancy for ApplicationBuilder {
         let mut builder = TenancyBuilder::from_env();
         configure(&mut builder);
         builder.apply(self)
-    }
-}
-
-fn infer_base_domain_from_app_url() -> Option<String> {
-    let raw = std::env::var("APP_URL").ok()?;
-    let after_scheme = raw.split_once("://").map(|(_, r)| r).unwrap_or(&raw);
-    let authority = after_scheme.split(['/', '?', '#']).next()?.trim();
-    // Strip optional `user:pass@` userinfo.
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    // Reject bracketed IPv6 literals (`[::1]:8000`).
-    if host_port.starts_with('[') {
-        return None;
-    }
-    let host = host_port
-        .split(':')
-        .next()?
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host.parse::<std::net::IpAddr>().is_ok()
-    {
-        None
-    } else {
-        Some(host)
     }
 }

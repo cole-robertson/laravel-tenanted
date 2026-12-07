@@ -53,7 +53,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 7. **Pairing with LiteBucket (Stateless Cloud / Laravel Cloud):**
    - For durable SQLite on S3 / Cloudflare R2 / Laravel Cloud Object Storage, add `laravel-litebucket = "0.2"`, call `.with_litebucket()`, and call `t.litebucket()` (or `t.litebucket_from_env()` to keep local SQLite in dev/tests) inside `.with_tenancy_using(|t| ...)`.
 8. **PostgreSQL & MySQL:**
-   - Default to SQLite (`laravel-tenanted = "0.3"`).
+   - Default to SQLite (`laravel-tenanted = "0.4"`).
    - If the user requires Postgres, use `default-features = false, features = ["postgres"]` and lead with **schema-per-tenant on one database**: `postgres://user:pass@host:5432/myapp?options=-c%20search_path%3D%22tenant_{tenant}%22` (note quoted schema name so hyphenated slugs like `acme-corp` work). Use `.../tenant_{tenant}` only when logical DB-per-tenant on one server is required.
 
 ## 3. Canonical Setup Patterns

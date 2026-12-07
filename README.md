@@ -27,15 +27,15 @@ Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) a
 ```toml
 # SQLite (default — ideal for local-first, VPS, Kamal, Fly.io, edge, or LiteBucket):
 [dependencies]
-laravel-tenanted = "0.3"
+laravel-tenanted = "0.4"
 
 # PostgreSQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.3", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.4", default-features = false, features = ["postgres"] }
 
 # MySQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.3", default-features = false, features = ["mysql"] }
+laravel-tenanted = { version = "0.4", default-features = false, features = ["mysql"] }
 ```
 
 Requires `laravel-rust` `0.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV).

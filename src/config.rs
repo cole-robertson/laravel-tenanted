@@ -138,6 +138,17 @@ pub struct TenantConfig {
     /// Optional `laravel::storage` disk names whose tenant root (`{storage_prefix}/{tenant_id}`)
     /// should be automatically deleted when `TenantManager::delete(...)` runs.
     pub cleanup_storage_disks: Vec<String>,
+    /// Whether `laravel_tenanted::broadcast::public(...)` / `public_for(...)` is allowed (default
+    /// `false` — fail-closed against unauthenticated public broadcast channels).
+    pub allow_public_broadcast_channel: bool,
+    /// Whether `laravel_tenanted::storage_disk("public")` (or any publicly-mounted local disk) is
+    /// allowed for tenant files (default `false` — fail-closed against unauthenticated public file
+    /// access).
+    pub allow_public_disk: bool,
+    /// When `true`, `TenantManager::delete(...)` automatically calls Reverb's HTTP API to
+    /// terminate all presence connections for the deleted tenant when Reverb credentials are
+    /// configured.
+    pub terminate_reverb_on_delete: bool,
     /// Optional custom tenant lister for `tenant:list` / `tenant:migrate --all` (falls back to
     /// scanning local SQLite directories + currently open tenants).
     pub(crate) lister: Option<TenantListerFn>,
@@ -147,14 +158,36 @@ pub struct TenantConfig {
     pub(crate) delete_fn: Option<TenantDeleteFn>,
 }
 
+/// Returns `true` ONLY for explicit local/testing development environments (`local`, `testing`,
+/// `dev`, `development`, case-insensitive).
+///
+/// Every other environment — including `production`, `Production`, `prod`, `staging`, `preview`,
+/// or unset/empty — is treated as fail-closed!
+pub(crate) fn is_dev_or_test_env(env_name: &str) -> bool {
+    matches!(
+        env_name.trim().to_ascii_lowercase().as_str(),
+        "local" | "testing" | "dev" | "development"
+    )
+}
+
+/// Returns `true` for every environment that must fail closed (everything except explicit
+/// `local`, `testing`, `dev`, `development`).
+pub(crate) fn is_production_like_env(env_name: &str) -> bool {
+    !is_dev_or_test_env(env_name)
+}
+
 impl TenantConfig {
+    /// Create a fail-closed [`TenantConfig`] (`require_tenant = true`, `auto_create = false`).
+    ///
+    /// Call `.auto_create(true)` for dev/sandbox lazy provisioning or `.allow_landlord_fallback()`
+    /// to opt out of `require_tenant`.
     pub fn new(url_template: impl Into<String>) -> Self {
         Self {
             url_template: url_template.into(),
             connection_prefix: "tenant_".into(),
             landlord_connection: None,
-            require_tenant: false,
-            auto_create: true,
+            require_tenant: true,
+            auto_create: false,
             context_key: "tenant".into(),
             max_open_tenants: 64,
             max_connections_per_tenant: 4,
@@ -163,33 +196,91 @@ impl TenantConfig {
             create_local_dirs: true,
             storage_prefix: "tenants".into(),
             cleanup_storage_disks: Vec::new(),
+            allow_public_broadcast_channel: false,
+            allow_public_disk: false,
+            terminate_reverb_on_delete: false,
             lister: None,
             exists_fn: None,
             delete_fn: None,
         }
     }
 
-    /// Build a zero-config [`TenantConfig`] populated from environment variables with safe defaults:
+    /// Build a zero-config [`TenantConfig`] populated from a `laravel::config::Env` (which
+    /// includes `.env` values and `.with_env(...)` / `.replace_env(...)` test overrides):
     ///
     /// - `TENANT_DATABASE_URL` or `TENANT_DATABASE_URL_TEMPLATE`
     ///   (default: `"sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc"`)
     /// - `TENANT_REQUIRE` (default: `true` — fail-closed!)
-    /// - `TENANT_AUTO_CREATE` (default: `false` when `APP_ENV=production`, `true` otherwise)
+    /// - `TENANT_AUTO_CREATE` (default: `true` ONLY in explicit `local`/`testing`/`dev`/`development`,
+    ///   `false` everywhere else including `production`, `staging`, `preview`, or unset `APP_ENV`)
     /// - `TENANT_MAX_OPEN` (default: `64`)
     /// - `TENANT_MAX_CONNECTIONS` (default: `4`)
     /// - `TENANT_CONTEXT_KEY` (default: `"tenant"`)
     /// - `TENANT_CENTRAL_CONNECTION` (optional)
+    pub fn from_laravel_env(env: &laravel::config::Env) -> Self {
+        let url_template = env
+            .get::<String>("TENANT_DATABASE_URL")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                env.get::<String>("TENANT_DATABASE_URL_TEMPLATE")
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc".into());
+
+        // Match laravel-rust's `Environment::Production` default when APP_ENV is unset.
+        let app_env = env
+            .get::<String>("APP_ENV")
+            .unwrap_or_else(|| "production".into());
+        let is_dev = is_dev_or_test_env(&app_env);
+
+        let require_tenant = env
+            .get::<String>("TENANT_REQUIRE")
+            .and_then(|v| parse_bool(&v))
+            .unwrap_or(true);
+        let auto_create = env
+            .get::<String>("TENANT_AUTO_CREATE")
+            .and_then(|v| parse_bool(&v))
+            .unwrap_or(is_dev);
+        let max_open = env.get::<usize>("TENANT_MAX_OPEN").unwrap_or(64);
+        let max_conns = env.get::<u32>("TENANT_MAX_CONNECTIONS").unwrap_or(4);
+        let context_key = env
+            .get::<String>("TENANT_CONTEXT_KEY")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "tenant".into());
+
+        let mut cfg = Self::new(url_template)
+            .auto_create(auto_create)
+            .max_open_tenants(max_open)
+            .max_connections_per_tenant(max_conns)
+            .context_key(context_key);
+        cfg.require_tenant = require_tenant;
+
+        if let Some(central) = env
+            .get::<String>("TENANT_CENTRAL_CONNECTION")
+            .filter(|s| !s.trim().is_empty())
+        {
+            cfg = cfg.central_connection(central.trim().to_owned());
+        }
+        cfg
+    }
+
+    /// Build a zero-config [`TenantConfig`] populated from process environment variables with
+    /// fail-closed defaults (unset `APP_ENV` defaults to `production`, matching `laravel-rust`).
+    ///
+    /// Note: when using [`crate::WithTenancy`] or [`crate::TenantedServiceProvider`], env vars are
+    /// also resolved from `laravel::config::Env` (after `.env` loads) inside
+    /// `ServiceProvider::config(...)`.
     pub fn from_env() -> Self {
         let url_template = std::env::var("TENANT_DATABASE_URL")
             .or_else(|_| std::env::var("TENANT_DATABASE_URL_TEMPLATE"))
             .unwrap_or_else(|_| "sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc".into());
 
-        let is_prod = std::env::var("APP_ENV")
-            .map(|v| v.eq_ignore_ascii_case("production") || v.eq_ignore_ascii_case("prod"))
-            .unwrap_or(false);
+        // Default unset APP_ENV to production (matching laravel-rust's Environment::Production).
+        let app_env = std::env::var("APP_ENV").unwrap_or_else(|_| "production".into());
+        let is_dev = is_dev_or_test_env(&app_env);
 
         let require_tenant = env_bool("TENANT_REQUIRE").unwrap_or(true);
-        let auto_create = env_bool("TENANT_AUTO_CREATE").unwrap_or(!is_prod);
+        let auto_create = env_bool("TENANT_AUTO_CREATE").unwrap_or(is_dev);
         let max_open = std::env::var("TENANT_MAX_OPEN")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -232,7 +323,8 @@ impl TenantConfig {
         self.central_connection(name)
     }
 
-    /// Enable fail-closed mode (equivalent to Rails' `ActiveRecord::Tenanted::NoTenantError`).
+    /// Enable fail-closed mode (default on [`TenantConfig::new`] and [`TenantConfig::from_env`];
+    /// equivalent to Rails' `ActiveRecord::Tenanted::NoTenantError`).
     ///
     /// Any query executed outside `laravel_tenanted::run(...)`, `ResolveTenantMiddleware`, or
     /// `laravel_tenanted::without_tenant(...)` fails immediately instead of silently writing to the
@@ -242,10 +334,38 @@ impl TenantConfig {
         self
     }
 
-    /// Control whether entering an unknown tenant lazily creates its database (default `true`).
-    /// Set to `false` to reject unknown tenants with `404` ([`TenantedError::TenantNotFound`]).
+    /// Explicitly opt out of fail-closed `require_tenant` mode so queries outside a tenant scope
+    /// fall back to the central/landlord connection instead of failing with `NoTenant`.
+    pub fn allow_landlord_fallback(mut self) -> Self {
+        self.require_tenant = false;
+        self
+    }
+
+    /// Control whether entering an unknown tenant lazily creates its database (default `false` —
+    /// fail-closed!). Set to `true` to lazily create/migrate on first access.
     pub fn auto_create(mut self, enabled: bool) -> Self {
         self.auto_create = enabled;
+        self
+    }
+
+    /// Explicitly allow `laravel_tenanted::broadcast::public(...)` (unauthenticated broadcast
+    /// channels). Off by default.
+    pub fn allow_public_broadcast_channel(mut self) -> Self {
+        self.allow_public_broadcast_channel = true;
+        self
+    }
+
+    /// Explicitly allow wrapping publicly-mounted storage disks (such as `"public"`) for tenant
+    /// files. Off by default.
+    pub fn allow_public_disk(mut self) -> Self {
+        self.allow_public_disk = true;
+        self
+    }
+
+    /// Automatically call Reverb's HTTP API on `TenantManager::delete(...)` to terminate all
+    /// presence connections subscribed to the deleted tenant's channels.
+    pub fn terminate_reverb_on_delete(mut self, enabled: bool) -> Self {
+        self.terminate_reverb_on_delete = enabled;
         self
     }
 
@@ -350,32 +470,43 @@ impl TenantConfig {
     /// Add an idempotent `CREATE INDEX IF NOT EXISTS` migration for declaring composite or
     /// covering indexes per tenant without hand-writing raw SQL boilerplate.
     ///
-    /// ```rust,ignore
-    /// config.create_index(
-    ///     "2026_04_01_000001_idx_invoices_label_cents",
-    ///     "idx_invoices_label_cents",
-    ///     "invoices",
-    ///     "label, cents",
-    /// )
-    /// ```
+    /// Strictly validates `index_name`, `table`, and `columns_sql` as safe SQL identifiers
+    /// (`[A-Za-z_][A-Za-z0-9_]*`, optional `ASC`/`DESC` per column) to block SQL injection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index_name`, `table`, or `columns_sql` contains invalid characters, quotes,
+    /// comments, or semicolons. Use [`Self::try_create_index`] for fallible validation.
+    #[track_caller]
     pub fn create_index(
-        mut self,
+        self,
         migration_name: impl Into<String>,
         index_name: impl AsRef<str>,
         table: impl AsRef<str>,
         columns_sql: impl AsRef<str>,
     ) -> Self {
-        let sql = format!(
-            "CREATE INDEX IF NOT EXISTS {} ON {} ({})",
-            index_name.as_ref().trim(),
-            table.as_ref().trim(),
-            columns_sql.as_ref().trim(),
-        );
+        self.try_create_index(migration_name, index_name, table, columns_sql)
+            .expect("invalid SQL identifier in TenantConfig::create_index")
+    }
+
+    /// Fallible variant of [`Self::create_index`] that validates `index_name`, `table`, and
+    /// `columns_sql` and returns an error instead of panicking on unsafe SQL.
+    pub fn try_create_index(
+        mut self,
+        migration_name: impl Into<String>,
+        index_name: impl AsRef<str>,
+        table: impl AsRef<str>,
+        columns_sql: impl AsRef<str>,
+    ) -> laravel::Result<Self> {
+        let index = validate_sql_identifier(index_name.as_ref(), "index_name")?;
+        let table_ident = validate_sql_identifier(table.as_ref(), "table")?;
+        let columns = validate_index_columns(columns_sql.as_ref())?;
+        let sql = format!("CREATE INDEX IF NOT EXISTS {index} ON {table_ident} ({columns})");
         self.migrations.push(TenantMigration {
             name: migration_name.into(),
             kind: MigrationKind::Sql(Cow::Owned(sql)),
         });
-        self
+        Ok(self)
     }
 
     /// Add multiple ordered migrations.
@@ -458,11 +589,86 @@ pub struct TenantPoolStats {
     pub active_tenant_ids: Vec<String>,
 }
 
-fn env_bool(key: &str) -> Option<bool> {
-    let raw = std::env::var(key).ok()?;
+fn parse_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+fn env_bool(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    parse_bool(&raw)
+}
+
+/// Strictly validate an unquoted SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, 1..=128 chars).
+pub(crate) fn validate_sql_identifier<'a>(raw: &'a str, field: &str) -> laravel::Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(laravel::Error::msg(format!(
+            "invalid SQL identifier for `{field}`: must be 1..=128 characters"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(laravel::Error::msg(format!(
+            "invalid SQL identifier `{trimmed}` for `{field}`: must start with an ASCII letter or `_`"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(laravel::Error::msg(format!(
+            "invalid SQL identifier `{trimmed}` for `{field}`: only [A-Za-z0-9_] allowed"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Strictly validate a comma-separated list of index column specifications
+/// (`col [ASC|DESC], ...`), blocking SQL injection (`;`, `--`, `/*`, quotes, expressions).
+pub(crate) fn validate_index_columns(raw: &str) -> laravel::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(laravel::Error::msg(
+            "invalid index columns: columns_sql cannot be empty",
+        ));
+    }
+    if trimmed.contains(';')
+        || trimmed.contains("--")
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
+        || trimmed.contains('\'')
+        || trimmed.contains('"')
+        || trimmed.contains('`')
+    {
+        return Err(laravel::Error::msg(format!(
+            "invalid index columns `{trimmed}`: unsafe SQL tokens are not allowed"
+        )));
+    }
+    let mut normalized = Vec::new();
+    for part in trimmed.split(',') {
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        match tokens.as_slice() {
+            [col] => {
+                let c = validate_sql_identifier(col, "column")?;
+                normalized.push(c.to_owned());
+            }
+            [col, dir]
+                if dir.eq_ignore_ascii_case("ASC") || dir.eq_ignore_ascii_case("DESC") =>
+            {
+                let c = validate_sql_identifier(col, "column")?;
+                normalized.push(format!("{c} {}", dir.to_ascii_uppercase()));
+            }
+            _ => {
+                return Err(laravel::Error::msg(format!(
+                    "invalid index column spec `{}`: expected `<column>` or `<column> ASC|DESC`",
+                    part.trim()
+                )));
+            }
+        }
+    }
+    Ok(normalized.join(", "))
 }

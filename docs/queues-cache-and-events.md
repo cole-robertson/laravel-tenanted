@@ -37,6 +37,8 @@ impl SendInvoiceReceipt {
 
 - Dispatching `SendInvoiceReceipt { invoice_id: 1 }.dispatch().await?` from an `acme` HTTP request automatically runs `handle()` inside `acme`'s database, cache, and log scope.
 - Dispatching it outside any tenant scope fails closed immediately with `TenantedError::NoTenant`.
+- If a tenant is deleted before a queued job executes, `TenantQueueMiddleware` refuses to resurrect its database and fails the job permanently (non-retryable). Store raw IDs (like `invoice_id: i64`) rather than pre-hydrated `#[model]` fields, and wrap `Job::failed()` hooks in `laravel_tenanted::run_in_job_tenant(...)`.
+- For background Tokio tasks spawned inside a tenant scope, use `laravel_tenanted::spawn(...)` / `tenants.spawn_for_current(...)` so `CURRENT_TENANT` and the pool `InFlightGuard` stay pinned until the task completes.
 - For jobs that may run either inside a tenant or centrally, use `TenantQueueMiddleware::optional()`.
 
 ---
@@ -64,10 +66,11 @@ Sharing one cache namespace across tenants is one of the most common sources of 
 When you use `.with_tenancy()` or `.with_tenancy_using(...)`, `laravel-tenanted` **automatically** registers the `"tenanted"` cache driver and sets it as your default cache store!
 
 Now **vanilla `laravel::cache::get` / `put` / `forget` / `flush` / `lock`** automatically:
-- Prefix every cache key with `tenant:{id}:` and every atomic lock with `tenant:{id}:lock:`
+- Prefix every cache key with `tenant:{id}:` and every atomic lock with `tenant:{id}:lock:`, wrapping your configured backing store (Memory, Redis, Database, etc.) with persisted per-tenant epochs so `flush()` and `delete()` invalidate across cluster nodes and restarts
 - Isolate `laravel::cache::flush()` strictly to the active tenant (without wiping other tenants or breaking active atomic locks!)
 - Invalidate all cached keys & locks for a tenant automatically on `TenantManager::delete(...)` so recreated tenant slugs never resurrect stale data
-- Fail closed with `TenantedError::NoTenant` if called outside a tenant scope
+- Automatically route framework-internal keys (`rate_limit:`, `laravel:debounce:`, `framework/schedule-`) to `central:` and pin central DB connections for database-backed `queue`/`session`/`cache` drivers
+- Fail closed with `TenantedError::NoTenant` if app keys are accessed outside a tenant scope (for per-request memoization across tenant switches, use `laravel_tenanted::once` / `once_for`)
 
 To allow non-tenant cache calls under a `central:` prefix (or keep your existing default cache store):
 
@@ -106,14 +109,16 @@ Prevent cross-tenant file leaks on local disks, S3, Cloudflare R2, or Laravel Cl
 let disk = laravel_tenanted::storage()?;
 disk.put("invoices/inv-001.pdf", pdf_bytes).await?;
 
-// Or target any named disk (`"s3"`, `"public"`, `"local"`, `"laravel_cloud"`):
+// Or target any named private disk (`"s3"`, `"local"`, `"laravel_cloud"`):
+// Note: `"public"` and publicly-mounted local disks are refused by default to prevent
+// unauthenticated `/storage/tenants/<victim>/...` leaks (opt in explicitly via `.allow_public_disk()`).
 let s3 = laravel_tenanted::storage_disk("s3")?;
 let bytes = s3.get("avatars/avatar.png").await?;
 
 // Listings automatically strip `tenants/{current}/` so paths stay clean & tenant-relative:
 let files = s3.all_files("").await?; // e.g. ["avatars/avatar.png"]
 
-// Path traversal (`..`, `\`, null bytes) is strictly rejected!
+// Path traversal (`..`, `\`, null bytes) and intra-disk local symlinks escaping the tenant root are strictly rejected!
 assert!(s3.get("../globex/avatars/avatar.png").await.is_err());
 ```
 

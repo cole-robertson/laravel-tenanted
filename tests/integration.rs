@@ -63,17 +63,19 @@ impl RecordAuditInvoice {
 }
 
 fn invoice_config(temp: &TempTenants) -> TenantConfig {
-    temp.config().schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
-        Box::pin(async move {
-            tx.schema()
-                .create("invoices", |table| {
-                    table.id();
-                    table.string("label");
-                    table.big_integer("cents");
-                })
-                .await
+    temp.config()
+        .auto_create(true)
+        .schema_migration("2026_01_01_000001_create_invoices_table", |tx| {
+            Box::pin(async move {
+                tx.schema()
+                    .create("invoices", |table| {
+                        table.id();
+                        table.string("label");
+                        table.big_integer("cents");
+                    })
+                    .await
+            })
         })
-    })
 }
 
 #[tokio::test]
@@ -219,7 +221,7 @@ async fn http_middleware_subdomain_header_typed_errors_and_auto_create_false() {
     let temp = TempTenants::new();
 
     let app = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|p| {
             p.add(
                 TenantedServiceProvider::new(
@@ -588,6 +590,7 @@ async fn optional_custom_resolver_transactions_and_tenancy_cache_wrapper() {
             p.add(
                 TenantedServiceProvider::new(
                     temp.config()
+                        .auto_create(true)
                         .require_tenant()
                         .migration("CREATE TABLE invoices (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, cents INTEGER NOT NULL)"),
                 )
@@ -826,7 +829,7 @@ async fn automagic_with_tenancy_using_wires_db_cache_middleware_migrations_and_c
 
     // ZERO TenantedServiceProvider, ZERO ResolveTenantMiddleware, ZERO StoreConfig, ZERO Box::pin!
     let app = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_tenancy_using(|t| {
             t.database(tpl)
                 .subdomain("saas.test")
@@ -927,6 +930,7 @@ async fn list_tenants_async_offloads_lister_to_blocking_pool_for_all_callers() {
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .auto_create(true)
                 .without_http_middleware()
                 .create_table("invoices", |table| {
                     table.id();
@@ -1211,6 +1215,7 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .auto_create(true)
                 .without_http_middleware()
                 .create_table("invoices", |table| {
                     table.id();

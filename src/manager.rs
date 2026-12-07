@@ -52,19 +52,48 @@ pub async fn resolve_manager() -> Result<Arc<TenantManager>, TenantedError> {
     global_manager().ok_or(TenantedError::NotConfigured)
 }
 
+/// Return the currently active tenant ID, verifying that the task-local scope (`CURRENT_TENANT`)
+/// and `laravel::context[context_key]` agree when both are in play.
+///
+/// Fails closed with [`TenantedError::TenantContextMismatch`] if `CURRENT_TENANT` and
+/// `laravel::context[context_key]` disagree (for example, if application code manually mutated
+/// `laravel::context["tenant"]` while inside a different tenant's DB scope), preventing
+/// split-brain where DB queries hit Tenant A while cache/storage/broadcast hit Tenant B.
+pub fn active_tenant_checked(context_key: &str) -> Result<Option<String>, TenantedError> {
+    let ctx_present = Context::current().is_some();
+    let ctx_val = if ctx_present {
+        laravel::context::get::<String>(context_key)
+    } else {
+        None
+    };
+
+    if let Ok(scoped) = CURRENT_TENANT.try_with(|t| t.clone()) {
+        if ctx_present && scoped != ctx_val {
+            return Err(TenantedError::TenantContextMismatch {
+                scoped,
+                context: ctx_val,
+            });
+        }
+        return Ok(scoped);
+    }
+
+    Ok(ctx_val)
+}
+
 /// Return the currently active tenant ID, if any.
 ///
 /// Checks the task-local scope first (supporting nested `run(...)` and `without_tenant(...)` overrides),
-/// then falls back to `laravel::context` so tasks spawned with `laravel::task::spawn` inherit the
-/// active tenant seamlessly.
+/// verifies consistency with `laravel::context[context_key]` (failing closed to `None` with an
+/// error log on mismatch), and falls back to `laravel::context` so tasks spawned with
+/// `laravel::task::spawn` inherit the active tenant.
 pub fn active_tenant(context_key: &str) -> Option<String> {
-    if let Ok(scoped) = CURRENT_TENANT.try_with(|t| t.clone()) {
-        return scoped;
+    match active_tenant_checked(context_key) {
+        Ok(tid) => tid,
+        Err(err) => {
+            tracing::error!(error = %err, "laravel-tenanted: failing closed on tenant context mismatch");
+            None
+        }
     }
-    if Context::current().is_some() {
-        return laravel::context::get::<String>(context_key);
-    }
-    None
 }
 
 /// Per-`laravel::context::Context` active scope tracker so concurrent `tokio::join!` /
@@ -191,6 +220,7 @@ struct PoolState {
     migrated: HashSet<String>,
     in_flight: HashMap<String, usize>,
     deleting: HashSet<String>,
+    owned_connections: HashSet<String>,
     evictions: u64,
 }
 
@@ -270,6 +300,34 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// Owned RAII pin for spawned background tasks (`TenantManager::spawn_for_current` /
+/// `laravel_tenanted::spawn`) keeping `in_flight[tenant] >= 1` until the spawned future finishes
+/// or is cancelled/dropped.
+struct OwnedInFlightGuard {
+    manager: Arc<TenantManager>,
+    tenant: String,
+    active: bool,
+}
+
+impl OwnedInFlightGuard {
+    fn new(manager: Arc<TenantManager>, tenant: String) -> Self {
+        Self {
+            manager,
+            tenant,
+            active: true,
+        }
+    }
+}
+
+impl Drop for OwnedInFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.manager.unpin_and_purge_excess(&self.tenant);
+        }
+    }
+}
+
 /// RAII guard that removes `tenant` from `PoolState::deleting` on drop (even on error or panic).
 struct DeletingGuard<'a> {
     manager: &'a TenantManager,
@@ -333,6 +391,7 @@ impl TenantManager {
                 migrated: HashSet::new(),
                 in_flight: HashMap::new(),
                 deleting: HashSet::new(),
+                owned_connections: HashSet::new(),
                 evictions: 0,
             }),
             in_flight_notify: tokio::sync::Notify::new(),
@@ -443,6 +502,8 @@ impl TenantManager {
             // `old_tid` can never add a fresh connection before this eviction removes it!
             for old_tid in &evicted {
                 let old_name = format!("{}{}", self.config.connection_prefix, old_tid);
+                st.owned_connections.remove(&old_name);
+                self.db.disconnect(&old_name);
                 self.db.purge(&old_name);
                 self.db.remove_connection(&old_name);
             }
@@ -496,15 +557,16 @@ impl TenantManager {
     /// Non-blocking async variant of [`Self::exists`] that offloads custom `exists_fn` hooks
     /// (e.g. `laravel_litebucket::s3_tenant_exists`) onto Tokio's blocking thread pool so async
     /// worker threads are never stalled on S3/R2 network I/O.
-    async fn exists_async(&self, clean: &str) -> laravel::Result<bool> {
+    pub async fn exists_async(&self, tenant_id: &str) -> laravel::Result<bool> {
+        let clean = sanitize_tenant_id(tenant_id)?;
         if let Some(ref f) = self.config.exists_fn {
             let f = Arc::clone(f);
-            let tid = clean.to_owned();
+            let tid = clean.clone();
             return tokio::task::spawn_blocking(move || f(&tid))
                 .await
                 .map_err(|e| laravel::Error::msg(format!("tenant exists hook task failed: {e}")))?;
         }
-        self.exists(clean)
+        self.exists(&clean)
     }
 
     /// Run an async block strictly scoped to `tenant_id`.
@@ -523,13 +585,39 @@ impl TenantManager {
     where
         F: Future<Output = laravel::Result<T>>,
     {
+        self.run_inner(tenant_id, self.config.auto_create, fut).await
+    }
+
+    /// Run an async block strictly scoped to an **already existing** `tenant_id`, NEVER
+    /// auto-creating or resurrecting a missing/deleted tenant database (even when
+    /// `config.auto_create` is `true`).
+    ///
+    /// Used by [`crate::TenantQueueMiddleware`] so queued jobs for a deleted tenant fail cleanly
+    /// instead of silently recreating the tenant's database.
+    pub async fn run_existing<F, T>(&self, tenant_id: &str, fut: F) -> laravel::Result<T>
+    where
+        F: Future<Output = laravel::Result<T>>,
+    {
+        self.run_inner(tenant_id, false, fut).await
+    }
+
+    async fn run_inner<F, T>(
+        &self,
+        tenant_id: &str,
+        allow_auto_create: bool,
+        fut: F,
+    ) -> laravel::Result<T>
+    where
+        F: Future<Output = laravel::Result<T>>,
+    {
         let clean = sanitize_tenant_id(tenant_id)?;
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
         self.scope_entries
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // Ensure connection is open, migrated, and pinned in-flight before executing `fut`.
-        let pin = self.acquire_pinned_connection(&clean).await?;
+        // Boxed so deeply nested `run(...)` scopes keep a tiny stack frame even in debug builds.
+        let pin = Box::pin(self.acquire_pinned_connection(&clean, allow_auto_create)).await?;
 
         let entered_tenant = clean.clone();
         let entered_conn = conn_name.clone();
@@ -577,7 +665,79 @@ impl TenantManager {
         result
     }
 
-    async fn acquire_pinned_connection(&self, clean: &str) -> laravel::Result<InFlightGuard<'_>> {
+    /// Spawn a background Tokio task pinned to the currently active tenant.
+    ///
+    /// Unlike raw `tokio::spawn` or `laravel::task::spawn`, this captures `CURRENT_TENANT`,
+    /// binds `db.using_connection` to the tenant's pool, AND holds an in-flight pin until the
+    /// spawned task completes so LRU eviction and `TenantManager::delete` never yank the pool out
+    /// from underneath the running task.
+    ///
+    /// Fails closed with [`TenantedError::NoTenant`] if no tenant is active,
+    /// [`TenantedError::TenantContextMismatch`] on split-brain context, or
+    /// [`TenantedError::TenantBusy`] if the tenant is currently being deleted.
+    pub fn spawn_for_current<F, T>(
+        self: &Arc<Self>,
+        fut: F,
+    ) -> laravel::Result<tokio::task::JoinHandle<T>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let raw = active_tenant_checked(&self.config.context_key)?.ok_or(TenantedError::NoTenant)?;
+        self.spawn_for(&raw, fut)
+    }
+
+    /// Spawn a background Tokio task explicitly pinned to `tenant_id` (holding an in-flight pin
+    /// until the spawned task completes).
+    pub fn spawn_for<F, T>(
+        self: &Arc<Self>,
+        tenant_id: &str,
+        fut: F,
+    ) -> laravel::Result<tokio::task::JoinHandle<T>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let clean = sanitize_tenant_id(tenant_id)?;
+        let pin = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.deleting.contains(&clean) {
+                return Err(TenantedError::TenantBusy { tenant: clean }.into());
+            }
+            st.pin(&clean);
+            OwnedInFlightGuard::new(Arc::clone(self), clean.clone())
+        };
+
+        let mgr = Arc::clone(self);
+        let conn_name = format!("{}{}", self.config.connection_prefix, clean);
+        let ctx_key = self.config.context_key.clone();
+        let scoped = async move {
+            let _pin = pin;
+            let _ = mgr.connection(&clean).await;
+            mgr.db
+                .using_connection(
+                    conn_name,
+                    CURRENT_TENANT.scope(
+                        Some(clean.clone()),
+                        ContextSyncFuture::new(ctx_key, Some(clean), fut),
+                    ),
+                )
+                .await
+        };
+
+        let handle = if Context::current().is_some() {
+            laravel::task::spawn(scoped)
+        } else {
+            tokio::spawn(scoped)
+        };
+        Ok(handle)
+    }
+
+    async fn acquire_pinned_connection(
+        &self,
+        clean: &str,
+        allow_auto_create: bool,
+    ) -> laravel::Result<InFlightGuard<'_>> {
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
 
         // Lock-free async fast path: tenant is already open and migrated.
@@ -623,14 +783,14 @@ impl TenantManager {
             }
             .into());
         }
-        if !self.config.auto_create && !self.exists_async(clean).await? {
+        if !allow_auto_create && !self.exists_async(clean).await? {
             return Err(TenantedError::TenantNotFound {
                 tenant: clean.to_owned(),
             }
             .into());
         }
 
-        let (_conn, pin) = self.open_connection_locked(clean, true, true).await?;
+        let (_conn, pin) = Box::pin(self.open_connection_locked(clean, true, true)).await?;
         Ok(pin.expect("pin=true always returns InFlightGuard"))
     }
 
@@ -816,7 +976,10 @@ impl TenantManager {
 
         // Fast path when already open and migrated.
         let fast_hit = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.deleting.contains(&clean) {
+                return Err(TenantedError::TenantBusy { tenant: clean }.into());
+            }
             let open = st.lru.iter().any(|t| t == &clean);
             let migrated_ok = self.config.migrations.is_empty() || st.migrated.contains(&clean);
             if open && migrated_ok {
@@ -831,6 +994,15 @@ impl TenantManager {
         }
 
         let _tlock = self.lock_tenant(&clean).await;
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deleting
+            .contains(&clean)
+        {
+            return Err(TenantedError::TenantBusy { tenant: clean }.into());
+        }
         if !self.config.auto_create && !self.exists_async(&clean).await? {
             return Err(TenantedError::TenantNotFound { tenant: clean }.into());
         }
@@ -902,10 +1074,29 @@ impl TenantManager {
         // while holding `self.state` so eviction and re-open can NEVER race!
         let (conn, needs_migration, evicted, guard) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.deleting.contains(clean) {
+                return Err(TenantedError::TenantBusy {
+                    tenant: clean.to_owned(),
+                }
+                .into());
+            }
             let already_open = st.lru.iter().any(|t| t == clean);
             let conn = if already_open && let Ok(existing) = self.db.connection(&conn_name) {
                 existing
             } else {
+                // Refuse to silently overwrite any pre-existing non-tenant connection registered
+                // in `DatabaseManager` (e.g. a static connection named `tenant_billing`).
+                if !st.owned_connections.contains(&conn_name)
+                    && self
+                        .db
+                        .connection_names()
+                        .iter()
+                        .any(|existing_name| existing_name == &conn_name)
+                {
+                    return Err(laravel::Error::msg(format!(
+                        "tenant connection name `{conn_name}` collides with an existing non-tenant database connection"
+                    )));
+                }
                 let cc = match prepared_cc {
                     Some(cc) => cc,
                     None => {
@@ -937,7 +1128,10 @@ impl TenantManager {
                 };
                 self.db.add_connection(conn_name.clone(), cc);
                 match self.db.connection(&conn_name) {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        st.owned_connections.insert(conn_name.clone());
+                        c
+                    }
                     Err(e) => {
                         self.db.remove_connection(&conn_name);
                         return Err(e);
@@ -955,6 +1149,8 @@ impl TenantManager {
             let evicted = st.pop_idle_evictions(self.config.max_open_tenants);
             for old_tid in &evicted {
                 let old_name = format!("{}{}", self.config.connection_prefix, old_tid);
+                st.owned_connections.remove(&old_name);
+                self.db.disconnect(&old_name);
                 self.db.purge(&old_name);
                 self.db.remove_connection(&old_name);
             }
@@ -1019,24 +1215,22 @@ impl TenantManager {
     }
 
     /// Return a tenant-scoped storage wrapper around the application's default `laravel::storage::Disk`
-    /// (`{storage_prefix}/{tenant_id}/...`), failing closed if no tenant is active.
+    /// (`{storage_prefix}/{tenant_id}/...`), failing closed if no tenant is active or if the disk
+    /// is publicly mounted without `.allow_public_disk()`.
     pub fn storage(&self) -> laravel::Result<crate::storage::TenantedStorage> {
-        let disk = laravel::storage::default_disk()?;
-        crate::storage::TenantedStorage::for_current(
-            disk,
-            &self.config.context_key,
-            self.config.storage_prefix.clone(),
-        )
+        let default_name = laravel::config().filesystems.default.clone();
+        self.storage_disk(&default_name)
     }
 
     /// Return a tenant-scoped storage wrapper around a named `laravel::storage::Disk` (e.g. `"s3"`
-    /// or `"public"`), failing closed if no tenant is active.
+    /// or `"local"`), failing closed if no tenant is active or if `"public"` / a publicly-mounted
+    /// local disk is requested without `.allow_public_disk()`.
     pub fn storage_disk(&self, disk_name: &str) -> laravel::Result<crate::storage::TenantedStorage> {
-        let disk = laravel::storage::disk(disk_name)?;
-        crate::storage::TenantedStorage::for_current(
-            disk,
+        crate::storage::TenantedStorage::for_current_named_disk(
+            disk_name,
             &self.config.context_key,
             self.config.storage_prefix.clone(),
+            self.config.allow_public_disk,
         )
     }
 
@@ -1052,6 +1246,8 @@ impl TenantManager {
             return Err(TenantedError::TenantBusy { tenant: clean }.into());
         }
         st.lru.retain(|t| t != &clean);
+        st.owned_connections.remove(&conn_name);
+        self.db.disconnect(&conn_name);
         self.db.purge(&conn_name);
         self.db.remove_connection(&conn_name);
         Ok(())
@@ -1112,27 +1308,45 @@ impl TenantManager {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.lru.retain(|t| t != &clean);
             st.migrated.remove(&clean);
+            st.owned_connections.remove(&conn_name);
+            self.db.disconnect(&conn_name);
             self.db.purge(&conn_name);
             self.db.remove_connection(&conn_name);
         }
+        // Yield once so async pool teardown tasks finish closing SQLite file handles before we
+        // unlink the database file and its `-wal`/`-shm` sidecars.
+        tokio::task::yield_now().await;
 
-        // Immediately invalidate all cached keys & locks for this tenant so recreating the same
-        // slug later can never resurrect stale data from the deleted tenant, and eagerly forget
-        // tracked physical keys directly on the underlying cache stores/repositories (avoiding
-        // double-prefixing or NoTenant errors when the default store is TenantedCacheStore).
+        // Immediately invalidate all cached keys & locks for this tenant (including persisted
+        // backing-store epochs) so recreating the same slug later can never resurrect stale data.
         self.cache_epochs.evict_all(&clean).await;
 
+        // Terminate active Reverb presence connections for this tenant when Reverb is configured.
+        if self.config.terminate_reverb_on_delete
+            && Context::current().is_some()
+            && let Err(err) = crate::broadcast::terminate_tenant_presence_connections(&clean).await
+        {
+            tracing::warn!(
+                tenant = %clean,
+                error = %err,
+                "laravel-tenanted: failed to terminate Reverb presence connections during tenant delete"
+            );
+        }
+
         // Clean up tenant directories on any storage disks opted into automatic cleanup.
+        // Propagate real cleanup errors (only ignoring `NotFound` when the tenant had no files).
         if Context::current().is_some() && !self.config.cleanup_storage_disks.is_empty() {
             for disk_name in &self.config.cleanup_storage_disks {
-                if let Ok(disk) = laravel::storage::disk(disk_name)
-                    && let Ok(scoped) = crate::storage::TenantedStorage::for_tenant(
-                        disk,
-                        &clean,
-                        self.config.storage_prefix.clone(),
-                    )
+                let scoped = crate::storage::TenantedStorage::for_tenant_named_disk(
+                    disk_name,
+                    &clean,
+                    self.config.storage_prefix.clone(),
+                    true,
+                )?;
+                if let Err(err) = scoped.delete_tenant_root().await
+                    && !err.is::<laravel::storage::NotFound>()
                 {
-                    let _ = scoped.delete_tenant_root().await;
+                    return Err(err);
                 }
             }
         }
@@ -1144,28 +1358,34 @@ impl TenantManager {
                 .await
                 .map_err(|e| laravel::Error::msg(format!("tenant delete hook task failed: {e}")))??;
         } else if let Some(path) = local_sqlite_file_path(&self.config.render_url(&clean)?) {
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let candidate = PathBuf::from(format!("{}{suffix}", path.display()));
-                match std::fs::remove_file(&candidate) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(laravel::Error::msg(format!(
-                            "failed to remove `{}`: {e}",
-                            candidate.display()
-                        )));
+            let clean_for_fs = clean.clone();
+            tokio::task::spawn_blocking(move || -> laravel::Result<()> {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let candidate = PathBuf::from(format!("{}{suffix}", path.display()));
+                    match std::fs::remove_file(&candidate) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(laravel::Error::msg(format!(
+                                "failed to remove `{}`: {e}",
+                                candidate.display()
+                            )));
+                        }
                     }
                 }
-            }
-            if let Some(parent) = path.parent()
-                && parent.is_dir()
-                && parent
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&clean))
-            {
-                let _ = std::fs::remove_dir(parent);
-            }
+                if let Some(parent) = path.parent()
+                    && parent.is_dir()
+                    && parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&clean_for_fs))
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| laravel::Error::msg(format!("tenant file cleanup task failed: {e}")))??;
         } else {
             return Err(laravel::Error::msg(format!(
                 "cannot delete remote tenant `{clean}` without configuring TenantConfig::on_delete(...)"
@@ -1197,6 +1417,8 @@ impl TenantManager {
         let n = evicted.len();
         for tid in evicted {
             let conn_name = format!("{}{}", self.config.connection_prefix, tid);
+            st.owned_connections.remove(&conn_name);
+            self.db.disconnect(&conn_name);
             self.db.purge(&conn_name);
             self.db.remove_connection(&conn_name);
         }

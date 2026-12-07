@@ -518,27 +518,16 @@ impl ResolveTenantMiddleware {
     /// 1. `<tenant>.<base_domain>` subdomain (when `base_domain` is configured and matches a
     ///    non-ignored single-label subdomain) — prevents `X-Tenant-ID` header spoofing when
     ///    serving requests on tenant subdomains.
-    /// 2. Configured HTTP header fallback (e.g. `X-Tenant-ID`), used when hitting the apex
+    /// 2. Multi-label subdomains of `base_domain` (e.g. `a.b.myapp.com`) do **not** fall through
+    ///    to header fallback.
+    /// 3. Configured HTTP header fallback (e.g. `X-Tenant-ID`), used when hitting the apex
     ///    domain, an ignored subdomain (`api.*`), `localhost`, or a non-subdomain host.
     pub fn resolve_from_headers(&self, host: Option<&str>, header_val: Option<&str>) -> Option<String> {
         if let (Some(base), Some(raw_host)) = (&self.base_domain, host) {
-            let trimmed_host = raw_host.trim();
-            // Strip `:port` without mangling bracketed IPv6 literals like `[::1]:8080`.
-            let without_port = if trimmed_host.starts_with('[') {
-                trimmed_host
-            } else {
-                trimmed_host.split(':').next().unwrap_or(trimmed_host)
-            };
-            // Normalize case and strip optional trailing FQDN dot (`acme.myapp.com.`).
-            let host_only = without_port.trim_end_matches('.').to_ascii_lowercase();
-            let base_clean = base.trim_end_matches('.').to_ascii_lowercase();
-            let suffix = format!(".{base_clean}");
-            if let Some(sub) = host_only.strip_suffix(&suffix)
-                && !sub.is_empty()
-                && !sub.contains('.')
-                && !self.ignored_subdomains.iter().any(|ig| ig == sub)
-            {
-                return Some(sub.to_string());
+            match classify_subdomain_host(raw_host, base, &self.ignored_subdomains) {
+                SubdomainMatch::Tenant(sub) => return Some(sub),
+                SubdomainMatch::MultiLabelOrMalformed => return None,
+                SubdomainMatch::ApexOrIgnored | SubdomainMatch::Unrelated => {}
             }
         }
         if let Some(h) = header_val.map(str::trim).filter(|s| !s.is_empty()) {
@@ -548,8 +537,10 @@ impl ResolveTenantMiddleware {
     }
 
     /// Resolve the tenant identifier directly from a `laravel::http::Request`, enforcing
-    /// anti-smuggling checks (rejecting duplicate or non-ASCII `Host`/tenant headers) and
-    /// falling back to HTTP/2 `:authority` when no `Host` header is present.
+    /// anti-smuggling checks (rejecting duplicate or non-ASCII `Host`/`X-Forwarded-Host`/tenant
+    /// headers, conflicting `Host` vs `X-Forwarded-Host` tenant hosts, comma-separated
+    /// `X-Forwarded-Host` spoofing, and multi-label `a.b.<base_domain>` bypasses) and staying
+    /// canonical with `laravel::http::Request::host()` / `TrustProxies` / `TrustHosts`.
     pub fn resolve_request(
         &self,
         request: &laravel::http::Request,
@@ -558,9 +549,9 @@ impl ResolveTenantMiddleware {
             return Ok(custom(request).filter(|s| !s.trim().is_empty()));
         }
 
-        // Extract `Host` safely (reject duplicate or non-UTF-8 `Host` headers; reject
-        // Host/URI-authority mismatches to block host-smuggling attacks; fall back to HTTP/2
-        // `:authority` on the request URI when no `Host` header is present).
+        // 1. Extract `Host` safely (reject duplicate or non-ASCII `Host` headers; reject
+        //    Host/URI-authority mismatches to block host-smuggling attacks; fall back to HTTP/2
+        //    `:authority` on the request URI when no `Host` header is present).
         let host_header = extract_single_header(request, "host")?;
         let uri_authority = request.uri().authority().map(|a| a.as_str());
         if let (Some(h), Some(a)) = (host_header, uri_authority)
@@ -571,16 +562,213 @@ impl ResolveTenantMiddleware {
                 reason: "Host header does not match request URI authority".into(),
             });
         }
-        let host = host_header.or(uri_authority);
+        let direct_host = host_header.or(uri_authority);
 
-        // Extract tenant header safely (reject duplicate header smuggling & non-UTF-8 values).
+        // 2. Extract `X-Forwarded-Host` safely (laravel-rust's `TrustProxies` already strips this
+        //    header from untrusted peers, so any remaining value comes from a trusted proxy and is
+        //    what `request.host()` / `TrustHosts` use). Reject duplicate headers or conflicting
+        //    comma-separated hosts.
+        let forwarded_host = extract_forwarded_host(request)?;
+
+        // 3. Reject conflicting `Host` and `X-Forwarded-Host` when either resolves against our
+        //    tenant `base_domain` (prevents `TrustHosts`/authorizers from seeing Tenant A while
+        //    the middleware resolves Tenant B).
+        if let (Some(xfh), Some(dh), Some(base)) = (forwarded_host.as_deref(), direct_host, &self.base_domain) {
+            let xfh_host = strip_port_and_trailing_dot(xfh);
+            let dh_host = strip_port_and_trailing_dot(dh);
+            if xfh_host != dh_host {
+                let xfh_match = classify_subdomain_host(xfh, base, &self.ignored_subdomains);
+                let dh_match = classify_subdomain_host(dh, base, &self.ignored_subdomains);
+                let dh_is_under_base = !matches!(dh_match, SubdomainMatch::Unrelated);
+                let xfh_is_under_base = !matches!(xfh_match, SubdomainMatch::Unrelated);
+                // Allow a trusted reverse proxy that forwards an internal upstream Host (e.g.
+                // `127.0.0.1:8080` or `app.internal`) alongside `X-Forwarded-Host: acme.app.com`,
+                // while REJECTING any conflict where `Host` itself targets `base_domain` (e.g.
+                // `Host: victim.app.com` vs `X-Forwarded-Host: attacker.app.com` or `evil.com`).
+                if dh_is_under_base || (xfh_is_under_base && matches!(dh_match, SubdomainMatch::MultiLabelOrMalformed)) {
+                    return Err(TenantedError::InvalidTenantId {
+                        raw: format!("Host={dh}, X-Forwarded-Host={xfh}"),
+                        reason: "conflicting Host and X-Forwarded-Host tenant hosts".into(),
+                    });
+                }
+            }
+        }
+
+        // Canonical host matching `laravel::http::Request::host()` / `TrustHosts`.
+        let canonical_host = forwarded_host.as_deref().or(direct_host);
+
+        if let (Some(base), Some(raw_host)) = (&self.base_domain, canonical_host) {
+            match classify_subdomain_host(raw_host, base, &self.ignored_subdomains) {
+                SubdomainMatch::Tenant(sub) => return Ok(Some(sub)),
+                SubdomainMatch::MultiLabelOrMalformed => {
+                    return Err(TenantedError::InvalidTenantId {
+                        raw: raw_host.to_owned(),
+                        reason: format!(
+                            "multi-label or malformed subdomain under `{base}` is not allowed"
+                        ),
+                    });
+                }
+                SubdomainMatch::ApexOrIgnored | SubdomainMatch::Unrelated => {}
+            }
+        }
+
+        // Extract tenant header safely (reject duplicate header smuggling & non-ASCII values).
         let header_val = match self.header_name.as_deref() {
             Some(name) => extract_single_header(request, name)?,
             None => None,
         };
 
-        Ok(self.resolve_from_headers(host, header_val))
+        Ok(header_val
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned))
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SubdomainMatch {
+    Tenant(String),
+    ApexOrIgnored,
+    MultiLabelOrMalformed,
+    Unrelated,
+}
+
+fn strip_port_and_trailing_dot(raw_host: &str) -> String {
+    let trimmed = raw_host.trim();
+    let without_port = if trimmed.starts_with('[') {
+        trimmed
+    } else {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    };
+    without_port
+        .strip_suffix('.')
+        .unwrap_or(without_port)
+        .to_ascii_lowercase()
+}
+
+fn classify_subdomain_host(
+    raw_host: &str,
+    base_domain: &str,
+    ignored_subdomains: &[String],
+) -> SubdomainMatch {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() || trimmed.starts_with('[') {
+        return SubdomainMatch::Unrelated;
+    }
+    let without_port = trimmed.split(':').next().unwrap_or(trimmed);
+    // Reject double trailing dots (`acme.app.com..`) or empty interior labels (`acme..app.com`).
+    let single_dot_stripped = without_port.strip_suffix('.').unwrap_or(without_port);
+    let host_only = single_dot_stripped.to_ascii_lowercase();
+    let base_clean = base_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_only == base_clean {
+        return SubdomainMatch::ApexOrIgnored;
+    }
+    let suffix = format!(".{base_clean}");
+    if let Some(sub) = host_only.strip_suffix(&suffix) {
+        if single_dot_stripped.ends_with('.') || host_only.contains("..") || sub.is_empty() || sub.contains('.') {
+            return SubdomainMatch::MultiLabelOrMalformed;
+        }
+        if ignored_subdomains.iter().any(|ig| ig == sub) {
+            return SubdomainMatch::ApexOrIgnored;
+        }
+        return SubdomainMatch::Tenant(sub.to_owned());
+    }
+    SubdomainMatch::Unrelated
+}
+
+fn extract_forwarded_host(
+    request: &laravel::http::Request,
+) -> Result<Option<String>, TenantedError> {
+    let Some(raw) = extract_single_header(request, "x-forwarded-host")? else {
+        return Ok(None);
+    };
+    let entries: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let first_norm = normalize_authority(entries[0]);
+    for other in &entries[1..] {
+        if normalize_authority(other) != first_norm {
+            return Err(TenantedError::InvalidTenantId {
+                raw: raw.to_owned(),
+                reason: "conflicting comma-separated values in X-Forwarded-Host".into(),
+            });
+        }
+    }
+    Ok(Some(entries[0].to_owned()))
+}
+
+/// Safely switch the active tenant stored in a Laravel session, **regenerating the session ID and
+/// CSRF token** (`session.regenerate()`) to prevent session fixation and cross-tab tenant
+/// confusion.
+///
+/// Uses the session key configured on [`crate::TenantManager`] via `.session(key)` /
+/// `.resolve_from_session(key)`. For an explicit session key, use [`switch_tenant_session_key`].
+pub async fn switch_tenant_session(
+    request: &laravel::http::Request,
+    tenant_id: &str,
+) -> laravel::Result<String> {
+    let manager = resolve_manager().await?;
+    let key = manager
+        .auth_policy()
+        .signed_session_key
+        .as_deref()
+        .ok_or_else(|| {
+            laravel::Error::msg(
+                "switch_tenant_session requires a session tenant resolver (configure `.session(key)` or call `switch_tenant_session_key`)",
+            )
+        })?;
+    switch_tenant_session_key(request, key, tenant_id)
+}
+
+/// Safely switch the active tenant stored under `session_key` in `request`'s Laravel session,
+/// validating `tenant_id` via [`sanitize_tenant_id`] and calling `session.regenerate()` to rotate
+/// the session ID and CSRF token.
+pub fn switch_tenant_session_key(
+    request: &laravel::http::Request,
+    session_key: &str,
+    tenant_id: &str,
+) -> laravel::Result<String> {
+    let clean = sanitize_tenant_id(tenant_id)?;
+    let session = request.session()?;
+    session.regenerate()?;
+    session.put(session_key, &clean);
+    Ok(clean)
+}
+
+/// Clear the active tenant from `request`'s Laravel session and regenerate the session ID and CSRF
+/// token.
+pub async fn clear_tenant_session(request: &laravel::http::Request) -> laravel::Result<()> {
+    let manager = resolve_manager().await?;
+    let key = manager
+        .auth_policy()
+        .signed_session_key
+        .as_deref()
+        .ok_or_else(|| {
+            laravel::Error::msg(
+                "clear_tenant_session requires a session tenant resolver (configure `.session(key)` or call `clear_tenant_session_key`)",
+            )
+        })?;
+    clear_tenant_session_key(request, key)
+}
+
+/// Clear `session_key` from `request`'s Laravel session and regenerate the session ID and CSRF
+/// token.
+pub fn clear_tenant_session_key(
+    request: &laravel::http::Request,
+    session_key: &str,
+) -> laravel::Result<()> {
+    let session = request.session()?;
+    session.regenerate()?;
+    session.forget(session_key);
+    Ok(())
 }
 
 /// Normalize an HTTP `Host` header or `:authority` value for anti-smuggling comparison:

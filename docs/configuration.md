@@ -106,7 +106,7 @@ LITEBUCKET_ENCRYPTION_KEY=pass:replace-with-a-strong-secret-passphrase
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
-laravel-tenanted = "0.3"
+laravel-tenanted = "0.4"
 laravel-litebucket = "0.2"
 ```
 
@@ -232,7 +232,7 @@ Application::configure()
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenanted = { version = "0.3", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.4", default-features = false, features = ["postgres"] }
 ```
 
 ```rust

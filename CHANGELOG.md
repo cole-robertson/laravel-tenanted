@@ -2,6 +2,26 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.4.0] - 2026-12-07
+
+### Breaking Security Hardening
+- **Fail-closed Reverb & Broadcasting defaults**:
+  - `TenantedServiceProvider::config` automatically tightens `config.reverb.apps[*].client_events` to `ClientEvents::None` (opt in via `.allow_reverb_client_events(...)`), refuses to boot in production/staging if `ClientEvents::All` is configured (`UnsafeReverbConfig`), and narrows wildcard `allowed_origins: ["*"]` to `[base_domain, *.base_domain]` (refusing wildcard origins in prod/staging unless `.allow_wildcard_reverb_origins()` is set).
+  - `TenantedBroadcastMiddleware` automatically rewrites presence `channel_data.user_id` to `"{tenant}:{raw_id}"` and re-signs the Pusher/Reverb HMAC-SHA256 grant, eliminating cross-tenant `terminate_user` collisions.
+  - Enforced Reverb's 164-byte channel limit and strict charset validation, added `private_cache` / `presence_cache` helpers, fail-closed `broadcast::public` / `guard_channel` (`PublicBroadcastChannelDisallowed`), and `terminate_tenant_user` / `delete()` Reverb termination hooks.
+- **Fail-closed `TenantConfig::new` & production/staging env defaults**:
+  - `TenantConfig::new(...)` now defaults to `require_tenant: true` and `auto_create: false` (explicit `.allow_landlord_fallback()` / `.auto_create(true)` opt-ins).
+  - Env resolution runs inside `TenantedServiceProvider::config(&mut Config, &Env)` using `laravel::config::Env` (honoring `.env` and `.replace_env()`), treats every env except `local`/`testing`/`dev`/`development` (including `staging`, `preview`, `Production`, unset) as fail-closed, and never adds `localhost`/`127.0.0.1` to `TrustHosts` outside dev/test.
+  - `.session(...)` now covers both `web` and `api` (`MiddlewareTarget::WebAndApi`); added `switch_tenant_session` / `clear_tenant_session` with session regeneration.
+- **Unified `Host` / `X-Forwarded-Host` validation**: rejects conflicting `Host` vs trusted `X-Forwarded-Host`, duplicate/non-ASCII headers, and multi-label subdomain bypasses onto `X-Tenant-ID` fallback.
+- **Backing-store cache epochs & external store wrapping**: `TenantedCacheStore` wraps external stores (`redis`, `database`, etc.) and persists per-tenant key/lock epochs in the backing store for multi-node & post-restart invalidation. Auto-pins central DB connections on database `queue`/`session`/`cache` drivers, routes framework cache keys (`rate_limit:`, `laravel:debounce:`, `framework/schedule-`) cleanly to `central:`, resolves per-Application `TenantedRuntimeHandles` without requiring `.install_global()`, and adds `laravel_tenanted::once` / `once_for`.
+- **Queue, Tasks, Storage & DB lifecycle hardening**:
+  - `TenantQueueMiddleware` never resurrects deleted tenants (permanently failing non-retryable on missing/invalid/absent tenants); added `run_in_job_tenant` for `Job::failed()`.
+  - Added `active_tenant_checked` (failing closed on `CURRENT_TENANT` vs `Context` split-brain) and `laravel_tenanted::spawn` / `spawn_for_current` holding `OwnedInFlightGuard`.
+  - `TenantedStorage` enforces local intra-disk symlink containment, refuses `"public"` / publicly-mounted local disks unless `.allow_public_disk()` is enabled, adds `temporary_url`/`temporary_upload_url`/`put_file`/`put_file_as`/`write_stream`, and propagates cleanup errors on `delete()`.
+  - `sanitize_tenant_id` rejects reserved slugs (`central`, `landlord`, `default`, `admin`, `api`, `www`, `main`, etc.); `create_index` validates SQL identifiers; `TenantManager` prevents overwriting existing non-tenant connections, fences `connection()` during `delete()`, and drains pools before unlinking SQLite files.
+- **Expanded `TenantIsolationAudit`**: now audits Reverb config, `Channels` registrations, `/broadcasting/auth`, and ungrouped `routing.routes(...)` bypassing group-scoped middleware.
+
 ## [0.3.1] - 2026-12-07
 
 ### Fixed

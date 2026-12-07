@@ -3,9 +3,11 @@
 //!
 //! ```rust,ignore
 //! use laravel::http::Json;
+//! use laravel::model::model;
 //! use laravel_tenanted::Tenant;
 //!
-//! // Fails with `400 Bad Request` (`TenantedError::MissingTenant`) if no tenant is active:
+//! // Fails with `400 Bad Request` (`TenantedError::MissingTenant`) if no tenant is active, or
+//! // `500 Internal Server Error` (`TenantedError::TenantContextMismatch`) on scope divergence:
 //! async fn show(tenant: Tenant) -> laravel::Result<Json<Vec<Invoice>>> {
 //!     tracing::info!(tenant = %tenant, "listing invoices");
 //!     Ok(Json(Invoice::query().get().await?))
@@ -23,15 +25,18 @@ use std::ops::Deref;
 
 use laravel::axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use laravel::axum::http::request::Parts;
+use laravel::context::Context;
 use serde::Serialize;
 
 use crate::error::TenantedError;
-use crate::manager::{active_tenant, resolve_manager};
+use crate::manager::{active_tenant, active_tenant_checked, resolve_manager};
+use crate::provider::TenantedRuntimeHandles;
 
 /// Verified active tenant extracted into any `laravel-rust` route handler.
 ///
 /// - As `tenant: Tenant` — requires an active tenant (returns `400 Bad Request` /
-///   [`TenantedError::MissingTenant`] if none is active).
+///   [`TenantedError::MissingTenant`] if none is active, or `500` on
+///   [`TenantedError::TenantContextMismatch`]).
 /// - As `tenant: Option<Tenant>` — succeeds with `None` on untenanted routes (e.g. marketing,
 ///   health, or signup routes when using [`crate::ResolveTenantMiddleware::optional`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -83,22 +88,27 @@ impl fmt::Display for Tenant {
     }
 }
 
-async fn current_tenant_for_request() -> Option<String> {
-    let key = resolve_manager()
+async fn resolve_context_key() -> String {
+    if Context::current().is_some()
+        && let Some(handles) = laravel::config().get::<TenantedRuntimeHandles>()
+    {
+        return handles.context_key.clone();
+    }
+    resolve_manager()
         .await
         .map(|m| m.config.context_key.clone())
-        .unwrap_or_else(|_| "tenant".into());
-    active_tenant(&key)
+        .unwrap_or_else(|_| "tenant".into())
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Tenant {
     type Rejection = laravel::Error;
 
     async fn from_request_parts(_parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        current_tenant_for_request()
-            .await
-            .map(Self)
-            .ok_or_else(|| TenantedError::MissingTenant.into())
+        let key = resolve_context_key().await;
+        match active_tenant_checked(&key)? {
+            Some(tid) => Ok(Self(tid)),
+            None => Err(TenantedError::MissingTenant.into()),
+        }
     }
 }
 
@@ -109,6 +119,7 @@ impl<S: Send + Sync> OptionalFromRequestParts<S> for Tenant {
         _parts: &mut Parts,
         _state: &S,
     ) -> Result<Option<Self>, Self::Rejection> {
-        Ok(current_tenant_for_request().await.map(Self))
+        let key = resolve_context_key().await;
+        Ok(active_tenant(&key).map(Self))
     }
 }

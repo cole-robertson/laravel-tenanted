@@ -179,7 +179,20 @@ async fn production_boots_once_authorization_or_an_explicit_opt_out_is_configure
 
 #[tokio::test]
 async fn other_environments_boot_and_refuse_each_unauthorized_tenant_request() {
-    for app_env in ["local", "testing", "staging"] {
+    // Only explicit dev/test environments (`local`, `testing`, `dev`, `development`) boot with a
+    // warning while failing closed per request; `staging`, `preview`, `Production`, and unset
+    // `APP_ENV` refuse to boot outright!
+    for non_dev_env in ["staging", "preview", "Production"] {
+        assert_boot_refused(
+            boot_with(Some(non_dev_env), |t| {
+                t.header("x-tenant-id");
+            })
+            .await,
+            "`x-tenant-id` header",
+        );
+    }
+
+    for app_env in ["local", "testing", "dev", "development"] {
         let temp = TempTenants::new();
         let tpl = temp.config().url_template;
         let hits = Arc::new(AtomicUsize::new(0));
@@ -348,6 +361,7 @@ async fn session_tenant_is_reauthorized_on_every_request_so_revocation_is_immedi
             let members = Arc::clone(&auth_members);
             let checks = Arc::clone(&auth_checks);
             t.database(tpl.clone())
+                .auto_create(true)
                 .session("active_org")
                 .authorize_tenant(move |req: &Request, tenant: &str| {
                     checks.fetch_add(1, Ordering::SeqCst);

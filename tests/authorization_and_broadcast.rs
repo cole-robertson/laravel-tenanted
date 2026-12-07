@@ -264,6 +264,7 @@ async fn authorize_tenant_supports_bool_unit_redirect_named_fn_and_trait_impl_be
         .with_tenancy_using(move |t| {
             // Note: calling `.authorize_tenant(...)` BEFORE `.subdomain(...)` also works!
             t.database(tpl)
+                .auto_create(true)
                 .central_connection("central")
                 .authorize_tenant(async |req: &Request, tenant: &str| {
                     // Must execute on central connection, outside any tenant scope!
@@ -357,6 +358,7 @@ async fn authorize_tenant_supports_bool_unit_redirect_named_fn_and_trait_impl_be
         })
         .with_tenancy_using(move |t| {
             t.database(tpl_unit)
+                .auto_create(true)
                 .central_connection("central")
                 .header("x-tenant-id")
                 .authorize_tenant(named_unit_authorizer)
@@ -405,6 +407,7 @@ async fn authorize_tenant_supports_bool_unit_redirect_named_fn_and_trait_impl_be
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(tpl_redir)
+                .auto_create(true)
                 .subdomain("redir.test")
                 .authorize_tenant(async |req: &Request, tenant: &str| {
                     match req.header("x-user") {
@@ -453,6 +456,7 @@ async fn authorize_tenant_supports_bool_unit_redirect_named_fn_and_trait_impl_be
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(tpl_struct)
+                .auto_create(true)
                 .header("x-tenant-id")
                 .authorize_tenant(HeaderMatchesTenantAuthorizer);
         })
@@ -501,7 +505,7 @@ async fn on_web_and_api_middleware_covers_both_groups_and_isolation_audit_catche
     };
 
     let app = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_config(move |cfg, _| {
             cfg.app.key = Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
             cfg.database.default = "central".into();
@@ -511,6 +515,7 @@ async fn on_web_and_api_middleware_covers_both_groups_and_isolation_audit_catche
         })
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .auto_create(true)
                 .central_connection("central")
                 .resolve_tenant(path_resolver)
                 .authorize_tenant(async |req: &Request, tenant: &str| {
@@ -659,7 +664,7 @@ async fn session_resolver_works_alone_and_with_stacked_live_revocation_authorize
     let tpl = temp.config().url_template;
 
     let app = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_config(move |cfg, _| {
             cfg.app.key = Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
             cfg.database.default = "central".into();
@@ -669,6 +674,7 @@ async fn session_resolver_works_alone_and_with_stacked_live_revocation_authorize
         })
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .auto_create(true)
                 .central_connection("central")
                 .session("active_org")
                 .authorize_tenant(async |req: &Request, tenant: &str| {
@@ -771,6 +777,7 @@ async fn allow_public_tenants_explicitly_enables_public_multi_tenant_access() {
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .auto_create(true)
                 .subdomain("public.test")
                 .allow_public_tenants()
                 .create_table("secret_docs", |table| {
@@ -819,7 +826,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
     let tpl = temp.config().url_template;
 
     let app = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_config(move |cfg, _| {
             cfg.app.key = Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
             cfg.database.default = "central".into();
@@ -832,6 +839,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
         })
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .auto_create(true)
                 .central_connection("central")
                 .subdomain("rt.test")
                 .authorize_tenant(async |req: &Request, tenant: &str| {
@@ -1077,6 +1085,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
         })
         .with_tenancy_using(move |t| {
             t.database(tpl_sess)
+                .auto_create(true)
                 .session("active_org")
                 .trust_signed_session();
         })

@@ -1,17 +1,21 @@
 //! Ergonomic test helpers for isolated multi-tenant `laravel-rust` tests, including
-//! [`TempTenants`] and the reusable [`TenantIsolationAudit`] cross-tenant authorization harness.
+//! [`TempTenants`] and the reusable [`TenantIsolationAudit`] cross-tenant security harness.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use laravel::axum::http::Method;
+use laravel::broadcast::Channels;
+use laravel::config::reverb::ClientEvents;
 use laravel::foundation::Application;
 use laravel::routing::RouteInfo;
 use laravel::testing::{MakesHttpRequests, TestRequest};
 
+use crate::broadcast::non_tenanted_channel_patterns;
 use crate::config::TenantConfig;
 use crate::manager::TenantManager;
+use crate::provider::{MiddlewareTarget, TenantedRuntimeHandles};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -21,7 +25,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// ```rust,ignore
 /// let env = laravel_tenanted::testing::TempTenants::new();
 /// let config = env.config()
-///     .require_tenant()
+///     .auto_create(true)
 ///     .create_table("invoices", |t| {
 ///         t.id();
 ///         t.string("label");
@@ -57,6 +61,9 @@ impl TempTenants {
     }
 
     /// Return a ready-to-use `TenantConfig` pointing at `sqlite://<temp>/{tenant}/main.sqlite3?mode=rwc`.
+    ///
+    /// Uses fail-closed defaults (`require_tenant = true`, `auto_create = false`); chain
+    /// `.auto_create(true)` when a test relies on lazy provisioning.
     pub fn config(&self) -> TenantConfig {
         let template = format!(
             "sqlite://{}/{{tenant}}/main.sqlite3?mode=rwc",
@@ -91,17 +98,38 @@ pub fn tenant_parameterized_routes(app: &Application, param_name: &str) -> Vec<R
 
 /// Inspect `app.routes()` and return every `{<param_name>}` route whose route/group middleware
 /// stack does **not** contain `ResolveTenantMiddleware`.
-///
-/// Useful for catching regressions where `.on_web_middleware()` was configured instead of
-/// `.on_web_and_api_middleware()`, leaving `/api/...` routes unscoped.
-///
-/// Note: `laravel::routing::RouteInfo::middleware` reports `web`/`api` group middleware and
-/// per-route middleware (not global middleware).
 pub fn routes_missing_tenant_middleware(app: &Application, param_name: &str) -> Vec<RouteInfo> {
     tenant_parameterized_routes(app, param_name)
         .into_iter()
         .filter(|r| !route_has_tenant_middleware(r))
         .collect()
+}
+
+/// Inspect `app.routes()` when `ResolveTenantMiddleware` is attached to `web` / `api` /
+/// `web + api` (not `Global`) and return every non-framework route (e.g. ungrouped
+/// `routing.routes(...)` or an uncovered `api` group) that does NOT have `ResolveTenantMiddleware`
+/// attached.
+pub fn routes_bypassing_tenant_middleware(app: &Application) -> Vec<RouteInfo> {
+    let Some(handles) = app.config().get::<TenantedRuntimeHandles>() else {
+        return Vec::new();
+    };
+    if !handles.has_middleware || handles.middleware_target == MiddlewareTarget::Global {
+        return Vec::new();
+    }
+    app.routes()
+        .iter()
+        .filter(|r| !is_builtin_framework_route(&r.uri) && !route_has_tenant_middleware(r))
+        .cloned()
+        .collect()
+}
+
+fn is_builtin_framework_route(uri: &str) -> bool {
+    uri == "/up"
+        || uri == "/broadcasting/auth"
+        || uri.starts_with("/storage/")
+        || uri == "/storage"
+        || uri.starts_with("/_workflow/")
+        || uri == "/_workflow"
 }
 
 fn route_has_tenant_middleware(route: &RouteInfo) -> bool {
@@ -110,6 +138,45 @@ fn route_has_tenant_middleware(route: &RouteInfo) -> bool {
             || m.ends_with("::ResolveTenantMiddleware")
             || m.contains("ResolveTenantMiddleware")
     })
+}
+
+/// Audit `app.config().reverb.apps` for multi-tenant security issues:
+/// - Wildcard `allowed_origins` (`"*"`) unless `allow_wildcard_origins` is `true`
+/// - `ClientEvents::All` (always flagged — allows unauthenticated cross-tenant whisper injection!)
+/// - `ClientEvents::Members` unless `allow_member_client_events` is `true`
+pub fn audit_reverb_config(
+    app: &Application,
+    allow_wildcard_origins: bool,
+    allow_member_client_events: bool,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    for reverb_app in &app.config().reverb.apps {
+        if !allow_wildcard_origins
+            && reverb_app.allowed_origins.iter().any(|o| o.trim() == "*")
+        {
+            findings.push(format!(
+                "Reverb app `{}` has wildcard `allowed_origins` (`[\"*\"]`)",
+                reverb_app.id
+            ));
+        }
+        match reverb_app.client_events {
+            ClientEvents::None => {}
+            ClientEvents::All => {
+                findings.push(format!(
+                    "Reverb app `{}` has `client_events = ClientEvents::All` (allows unauthenticated cross-tenant whisper injection)",
+                    reverb_app.id
+                ));
+            }
+            ClientEvents::Members if !allow_member_client_events => {
+                findings.push(format!(
+                    "Reverb app `{}` has `client_events = ClientEvents::Members` instead of `ClientEvents::None`",
+                    reverb_app.id
+                ));
+            }
+            ClientEvents::Members => {}
+        }
+    }
+    findings
 }
 
 /// Outcome of probing a single `(method, uri)` pair during a [`TenantIsolationAudit`].
@@ -130,6 +197,9 @@ pub struct TenantRouteProbe {
 pub struct TenantAuditReport {
     pub probes: Vec<TenantRouteProbe>,
     pub missing_middleware_routes: Vec<String>,
+    pub ungrouped_routes: Vec<String>,
+    pub reverb_findings: Vec<String>,
+    pub channel_findings: Vec<String>,
     pub allowed_rejection_statuses: Vec<u16>,
 }
 
@@ -146,11 +216,6 @@ impl TenantAuditReport {
 
     /// Assert that at least one route was probed AND every probed route was rejected with one of
     /// `allowed_rejection_statuses` (defaults to `[401, 403, 404]`) without entering the tenant.
-    ///
-    /// # Panics
-    ///
-    /// Panics with a detailed per-route breakdown if any route was not rejected, or if zero probes
-    /// were configured/discovered.
     #[track_caller]
     pub fn assert_all_rejected(&self) {
         assert!(
@@ -182,10 +247,6 @@ impl TenantAuditReport {
 
     /// Assert that every discovered `{tenant}` route has `ResolveTenantMiddleware` attached in its
     /// `web`/`api` group or route middleware stack.
-    ///
-    /// # Panics
-    ///
-    /// Panics listing every tenant-parameterized route missing `ResolveTenantMiddleware`.
     #[track_caller]
     pub fn assert_middleware_attached(&self) {
         if !self.missing_middleware_routes.is_empty() {
@@ -195,55 +256,93 @@ impl TenantAuditReport {
             );
         }
     }
+
+    /// Assert that no ungrouped `routing.routes(...)` (or uncovered `web`/`api` routes) bypass
+    /// `ResolveTenantMiddleware` when group-scoped middleware targeting is used.
+    #[track_caller]
+    pub fn assert_no_ungrouped_bypass(&self) {
+        if !self.ungrouped_routes.is_empty() {
+            let list = self.ungrouped_routes.join("\n  - ");
+            panic!(
+                "Cross-tenant ungrouped route audit FAILED — the following routes bypass group-scoped ResolveTenantMiddleware (move them into `web`/`api`, use `Global` targeting, or explicitly skip public prefixes):\n  - {list}"
+            );
+        }
+    }
+
+    /// Assert that Reverb configuration has no wildcard origins or unsafe `client_events`.
+    #[track_caller]
+    pub fn assert_reverb_hardened(&self) {
+        if !self.reverb_findings.is_empty() {
+            let list = self.reverb_findings.join("\n  - ");
+            panic!(
+                "Reverb multi-tenant hardening audit FAILED:\n  - {list}"
+            );
+        }
+    }
+
+    /// Assert that every registered broadcast channel pattern is tenant-scoped (`tenant.{tenant}.*`).
+    #[track_caller]
+    pub fn assert_channels_tenanted(&self) {
+        if !self.channel_findings.is_empty() {
+            let list = self.channel_findings.join("\n  - ");
+            panic!(
+                "Broadcast channel isolation audit FAILED — non-tenanted channel pattern(s) registered:\n  - {list}"
+            );
+        }
+    }
+
+    /// Run every audit assertion at once: Reverb config, broadcast channels, middleware coverage,
+    /// ungrouped route bypasses, and (if probes were configured) route rejection probes.
+    #[track_caller]
+    pub fn assert_clean(&self) {
+        self.assert_reverb_hardened();
+        self.assert_channels_tenanted();
+        self.assert_middleware_attached();
+        self.assert_no_ungrouped_bypass();
+        if !self.probes.is_empty() {
+            self.assert_all_rejected();
+        }
+    }
 }
 
 type RequestConfigurator<'a> = Box<dyn Fn(TestRequest) -> TestRequest + 'a>;
 
-/// Reusable cross-tenant isolation test harness that verifies unauthorized callers are rejected
-/// across every tenant route in your `laravel-rust` application.
-///
-/// Works with both:
-/// - **Path-parameterized routes** via [`Self::discover_param_routes`] (automatically introspects
-///   `app.routes()` for `{tenant}` / `{org}` routes across both `web` and `api` groups), and
-/// - **Subdomain / header / explicit routes** via [`Self::probe`] and [`Self::probes`].
-///
-/// ```rust,ignore
-/// use laravel_tenanted::testing::TenantIsolationAudit;
-///
-/// let report = TenantIsolationAudit::new(&app)
-///     .discover_param_routes("tenant", "victim-org")
-///     .configure_request(|req| req.token(&attacker_token).header("accept", "application/json"))
-///     .run()
-///     .await;
-/// report.assert_middleware_attached();
-/// report.assert_all_rejected();
-/// ```
+/// Reusable cross-tenant security & isolation audit harness that verifies:
+/// - Unauthorized callers are rejected across every discovered/explicit tenant route without
+///   entering the target tenant scope
+/// - Reverb configuration is hardened (`ClientEvents::None`, no wildcard `allowed_origins`)
+/// - Broadcast `Channels` registrations only use tenant-scoped `tenant.{tenant}.*` patterns
+/// - Live `/broadcasting/auth` probes for victim tenant channels are rejected
+/// - No ungrouped `routing.routes(...)` bypass `web`/`api` tenant middleware
 pub struct TenantIsolationAudit<'a> {
     app: &'a Application,
     discovered_param: Option<(String, String)>,
     explicit_probes: Vec<(Method, String)>,
+    broadcast_probes: Vec<(String, String)>,
     param_overrides: HashMap<String, String>,
     skip_prefixes: Vec<String>,
     allowed_statuses: Vec<u16>,
     request_configurator: Option<RequestConfigurator<'a>>,
+    channel_findings: Vec<String>,
+    allow_wildcard_reverb_origins: bool,
+    allow_reverb_member_client_events: bool,
 }
 
 impl<'a> TenantIsolationAudit<'a> {
     /// Start a cross-tenant isolation audit against `app`.
-    ///
-    /// Defaults to expecting HTTP `401`, `403`, or `404` on every cross-tenant probe. Because a
-    /// denied tenant renders `404` (like a missing tenant), a probe also counts as a leak whenever
-    /// it entered the tenant scope — so a handler that 404s on a missing record after the request
-    /// got past authorization still fails the audit.
     pub fn new(app: &'a Application) -> Self {
         Self {
             app,
             discovered_param: None,
             explicit_probes: Vec::new(),
+            broadcast_probes: Vec::new(),
             param_overrides: HashMap::new(),
             skip_prefixes: Vec::new(),
             allowed_statuses: vec![401, 403, 404],
             request_configurator: None,
+            channel_findings: Vec::new(),
+            allow_wildcard_reverb_origins: false,
+            allow_reverb_member_client_events: false,
         }
     }
 
@@ -276,13 +375,47 @@ impl<'a> TenantIsolationAudit<'a> {
         self
     }
 
+    /// Audit a [`Channels`] registry and flag any channel pattern that is NOT tenant-scoped
+    /// (i.e. does not begin with `tenant.{tenant}.` as registered by `tenanted_private` /
+    /// `tenanted_presence` / `tenanted_private_cache` / `tenanted_presence_cache`).
+    pub fn audit_channels(mut self, channels: &Channels) -> Self {
+        self.channel_findings
+            .extend(non_tenanted_channel_patterns(channels));
+        self
+    }
+
+    /// Probe `POST /broadcasting/auth` for a victim tenant's private channel
+    /// (`private-tenant.{victim_tenant}.{topic}`) using the configured attacker request.
+    pub fn probe_broadcast_auth(
+        mut self,
+        victim_tenant: impl Into<String>,
+        topic: impl Into<String>,
+    ) -> Self {
+        self.broadcast_probes
+            .push((victim_tenant.into(), topic.into()));
+        self
+    }
+
+    /// Opt in to allowing wildcard Reverb `allowed_origins: ["*"]` during this audit.
+    pub fn allow_wildcard_reverb_origins(mut self) -> Self {
+        self.allow_wildcard_reverb_origins = true;
+        self
+    }
+
+    /// Opt in to allowing `ClientEvents::Members` on Reverb apps during this audit
+    /// (`ClientEvents::All` is always flagged).
+    pub fn allow_reverb_member_client_events(mut self) -> Self {
+        self.allow_reverb_member_client_events = true;
+        self
+    }
+
     /// Override the dummy value substituted for a non-tenant path parameter (defaults to `"1"`).
     pub fn param(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.param_overrides.insert(name.into(), value.into());
         self
     }
 
-    /// Skip discovered routes whose URI starts with `prefix` (for intentionally public routes).
+    /// Skip discovered routes (and ungrouped route checks) whose URI starts with `prefix`.
     pub fn skip_path_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.skip_prefixes.push(prefix.into());
         self
@@ -290,7 +423,6 @@ impl<'a> TenantIsolationAudit<'a> {
 
     /// Override the HTTP status codes considered a valid cross-tenant rejection (default
     /// `[401, 403, 404]`). A probe that entered the tenant scope is never a valid rejection.
-    /// For example, include `302` if unauthenticated web routes redirect to `/login`.
     pub fn expect_statuses<I>(mut self, statuses: I) -> Self
     where
         I: IntoIterator<Item = u16>,
@@ -308,8 +440,8 @@ impl<'a> TenantIsolationAudit<'a> {
         self
     }
 
-    /// Execute all discovered and explicit probes against the application and return a
-    /// [`TenantAuditReport`].
+    /// Execute all configuration checks, route coverage checks, and live probes against the
+    /// application and return a [`TenantAuditReport`].
     pub async fn run(self) -> TenantAuditReport {
         let mut plan: Vec<(Method, String, String)> = Vec::new();
         let mut missing_middleware_routes = Vec::new();
@@ -353,8 +485,20 @@ impl<'a> TenantIsolationAudit<'a> {
             plan.push((method, uri.clone(), uri));
         }
 
+        let ungrouped_routes: Vec<String> = routes_bypassing_tenant_middleware(self.app)
+            .into_iter()
+            .filter(|r| !self.skip_prefixes.iter().any(|p| r.uri.starts_with(p)))
+            .map(|r| format!("{} {}", r.methods.join("|"), r.uri))
+            .collect();
+
+        let reverb_findings = audit_reverb_config(
+            self.app,
+            self.allow_wildcard_reverb_origins,
+            self.allow_reverb_member_client_events,
+        );
+
         let manager = self.app.resolve::<TenantManager>().await;
-        let mut probes = Vec::with_capacity(plan.len());
+        let mut probes = Vec::with_capacity(plan.len() + self.broadcast_probes.len());
         for (method, uri, pattern) in plan {
             let mut req = self.app.request(method.clone(), &uri);
             if let Some(ref configure) = self.request_configurator {
@@ -375,9 +519,39 @@ impl<'a> TenantIsolationAudit<'a> {
             });
         }
 
+        for (victim, topic) in self.broadcast_probes {
+            let channel_name = format!("private-tenant.{victim}.{topic}");
+            let mut req = self
+                .app
+                .post("/broadcasting/auth")
+                .json(serde_json::json!({
+                    "channel_name": channel_name,
+                    "socket_id": "1234.5678"
+                }));
+            if let Some(ref configure) = self.request_configurator {
+                req = configure(req);
+            }
+            let entries_before = manager.scope_entries();
+            let response = req.await;
+            let entered_tenant = manager.scope_entries() != entries_before;
+            let status = response.status().as_u16();
+            let rejected = !entered_tenant && self.allowed_statuses.contains(&status);
+            probes.push(TenantRouteProbe {
+                method: Method::POST,
+                uri: format!("/broadcasting/auth ({channel_name})"),
+                route_pattern: "/broadcasting/auth".into(),
+                status,
+                entered_tenant,
+                rejected,
+            });
+        }
+
         TenantAuditReport {
             probes,
             missing_middleware_routes,
+            ungrouped_routes,
+            reverb_findings,
+            channel_findings: self.channel_findings,
             allowed_rejection_statuses: self.allowed_statuses,
         }
     }
