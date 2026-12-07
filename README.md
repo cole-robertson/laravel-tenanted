@@ -16,9 +16,9 @@ Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) a
 > **Why not shared-table `tenant_id` / Row-Level Security?** Shared-table row-level tenancy is a different architectural model where every table, index, and query carries `tenant_id`. If you want row-level multi-tenancy, use a row-level pattern or package instead. `laravel-tenanted` exists for teams who believe structural isolation is the cleanest, safest default.
 
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
-- **Fail-closed by default** — `.with_tenancy()` enables fail-closed mode automatically (or call `.require_tenant()` on manual `TenantConfig`) so any accidental query outside a tenant scope errors immediately instead of leaking or mutating the wrong database.
+- **Fail-closed by default (DB, HTTP, and WebSockets)** — `.with_tenancy()` enables fail-closed DB isolation (`require_tenant`) AND fail-closed HTTP tenant authorization (`MissingTenantAuthorizer` for untrusted `subdomain`/`header`/`resolve_tenant` resolvers until `.authorize_tenant(...)`, `.session(...)`, or explicit `.allow_public_tenants()` is configured) — so unauthorized requests NEVER open another customer's database.
 - **Storage-agnostic** — works with **local SQLite** (default), **PostgreSQL**, **MySQL**, or **S3/R2-backed SQLite (LiteBucket)** by changing a single URL template.
-- **Full-stack tenant isolation** — HTTP subdomain/header/custom resolution (with automatic `TrustHosts` & anti-spoofing), `Tenant` & `Option<Tenant>` controller extractors, automatic `laravel::context` propagation to queued jobs & structured logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()` / `storage_disk("s3")` with traversal protection), transactional schema migrations, in-flight-pinned LRU pool eviction, lifecycle events, and 5 native Artisan commands.
+- **Full-stack tenant isolation** — HTTP subdomain/header/custom/signed-session resolution with middleware-level `.authorize_tenant(...)`, `.on_web_and_api_middleware()` covering both web & `/api/...` groups, `Tenant` & `Option<Tenant>` extractors, fail-closed tenant-prefixed broadcasting & WebSocket channels (`laravel_tenanted::broadcast` + `TenantedChannelsExt`), automatic `laravel::context` propagation to queued jobs & logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()`), transactional schema migrations, in-flight-pinned LRU pool eviction, reusable `TenantIsolationAudit` test harness, lifecycle events, and 5 native Artisan commands.
 
 ---
 
@@ -65,11 +65,24 @@ fn main() -> ExitCode {
 }
 ```
 
-Need to declare a subdomain, signed-session resolver, or tenant tables in Rust? Swap `.with_tenancy()` for `.with_tenancy_using(|t| ...)`:
+Need to declare a subdomain + middleware-level tenant authorizer, signed-session resolver, or tenant tables in Rust? Swap `.with_tenancy()` for `.with_tenancy_using(|t| ...)`:
 
 ```rust
 .with_tenancy_using(|t| {
     t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
+        .central_connection("central")
+        .authorize_tenant(async |req: &laravel::http::Request, tenant: &str| {
+            // Runs on the central DB BEFORE opening the target tenant's DB!
+            let Some(user_id) = req.session().ok().and_then(|s| s.get::<i64>("user_id")) else {
+                return Ok(false); // 403 UnauthorizedTenant (target DB never opened)
+            };
+            Membership::query()
+                .filter(Membership::user_id.eq(user_id))
+                .filter(Membership::tenant_slug.eq(tenant))
+                .exists()
+                .await
+        })
+        .on_web_and_api_middleware()
         .create_table("invoices", |table| {
             table.id();
             table.string("label").unique();
@@ -77,6 +90,8 @@ Need to declare a subdomain, signed-session resolver, or tenant tables in Rust? 
         });
 })
 ```
+
+> **Fail-closed HTTP authorization:** Untrusted HTTP resolvers (`subdomain`, `header`, `resolve_tenant`, `from_env`) refuse to open a tenant database (`500 MissingTenantAuthorizer`) unless you configure `.authorize_tenant(...)`, switch to signed sessions (`.session("active_org")`), or explicitly opt in to public multi-tenant access with `.allow_public_tenants()`.
 
 ### 2. Write Completely Normal `laravel-rust` Code
 
@@ -135,7 +150,9 @@ cargo run -- tenant:list
 - **Cache & atomic locks** — `laravel::cache::put("banner", "Hi", ...)` automatically namespaces keys to `tenant:{id}:banner` and flushes only the active tenant.
 - **File storage** — `laravel_tenanted::storage()?.put("exports/report.csv", bytes).await?` (or `storage_disk("s3")?`) automatically prefixes paths to `tenants/{id}/...` and blocks path traversal.
 - **Background jobs** — add `laravel_tenanted::TenantQueueMiddleware::required()` on any `#[laravel::queue::job]` and dispatched jobs automatically restore the dispatching tenant via `laravel::context`.
-- **Inertia + Org Switcher** — use `t.session("active_org")` to resolve tenants from the signed Laravel session cookie (see [Inertia Org Switcher Guide](docs/inertia-org-switcher.md)).
+- **Broadcasting / WebSockets & SSE** — use `laravel_tenanted::broadcast::private("orders.1")?` / `topic("live-volume.1")?` (automatically prefixes `tenant.<id>.` and fails closed outside a tenant scope) and `channel.tenanted_private("orders.{order}", handler)` on `laravel::broadcast::Channels` (runs your `.authorize_tenant(...)` hook BEFORE opening the tenant DB on `POST /broadcasting/auth`, then scopes the handler to that tenant's DB).
+- **Inertia + Org Switcher** — use `t.session("active_org")` to resolve tenants from the signed Laravel session cookie, optionally stacking `.authorize_tenant(...)` for live revocation checks (see [Inertia Org Switcher Guide](docs/inertia-org-switcher.md)).
+- **Cross-tenant audit helper** — use `laravel_tenanted::testing::TenantIsolationAudit` in your test suite to automatically probe every `{tenant}` web & API route and verify zero cross-tenant leaks.
 
 ---
 

@@ -1,18 +1,240 @@
-//! First-class `laravel::http::Middleware` resolving a customer's tenant per HTTP request and
-//! running the entire request inside [`crate::TenantManager::run`].
+//! First-class `laravel::http::Middleware` resolving and authorizing a customer's tenant per HTTP
+//! request BEFORE entering [`crate::TenantManager::run`].
+//!
+//! By default, untrusted HTTP tenant resolvers (`subdomain`, `header`, `custom` / `resolve_tenant`,
+//! and `from_env`) **fail closed** with [`TenantedError::MissingTenantAuthorizer`] (`500`) until
+//! you either:
+//! - configure `.authorize_tenant(...)` (runs on the central/landlord connection BEFORE opening
+//!   the target tenant's database),
+//! - switch to signed-session resolution via [`ResolveTenantMiddleware::from_session`] /
+//!   `t.session("active_org")`, or
+//! - explicitly opt in to unauthenticated/public multi-tenant access with `.allow_public_tenants()`.
 
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::error::TenantedError;
+use crate::error::{TenantedError, sanitize_tenant_id};
 use crate::manager::resolve_manager;
 
 /// Custom tenant resolver callback inspecting an incoming `laravel::http::Request`.
 pub type RequestTenantResolver = Arc<dyn Fn(&laravel::http::Request) -> Option<String> + Send + Sync>;
 
+/// Boxed future returned by [`TenantAuthorizer::authorize`].
+pub type TenantAuthFuture<'a> =
+    Pin<Box<dyn Future<Output = laravel::Result<TenantAuthDecision>> + Send + 'a>>;
+
+/// Trust classification of the source used to resolve a tenant identifier from an HTTP request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantResolverTrust {
+    /// Tenant identifier originates from untrusted client-controlled HTTP input (`Host` subdomain,
+    /// HTTP header, URL path, query string, or arbitrary custom resolver).
+    ///
+    /// Fails closed with [`TenantedError::MissingTenantAuthorizer`] unless either
+    /// [`ResolveTenantMiddleware::authorize_tenant`] or
+    /// [`ResolveTenantMiddleware::allow_public_tenants`] is explicitly configured.
+    UntrustedHttp,
+
+    /// Tenant identifier originates from a server-signed / encrypted Laravel session cookie
+    /// (created via [`ResolveTenantMiddleware::from_session`] / `t.session(...)`).
+    ///
+    /// Allowed without a mandatory authorizer because clients cannot forge signed session values;
+    /// stacking `.authorize_tenant(...)` is still supported and recommended for live membership
+    /// and revocation re-checks on every request.
+    SignedSession,
+}
+
+/// Decision produced by a [`TenantAuthorizer`] before the tenant database is opened.
+pub enum TenantAuthDecision {
+    /// Authorization succeeded; proceed to open the tenant database and run downstream handlers.
+    Allow,
+    /// Authorization failed; reject immediately with [`TenantedError::UnauthorizedTenant`] (`403`)
+    /// without opening or hydrating the target tenant's database.
+    Deny,
+    /// Short-circuit the request immediately with a custom HTTP response (for example,
+    /// `Redirect::to("/login").into_response()`) without opening the target tenant's database.
+    Respond(laravel::http::Response),
+}
+
+impl std::fmt::Debug for TenantAuthDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Allow => f.write_str("TenantAuthDecision::Allow"),
+            Self::Deny => f.write_str("TenantAuthDecision::Deny"),
+            Self::Respond(_) => f.write_str("TenantAuthDecision::Respond(..)"),
+        }
+    }
+}
+
+/// Flexible return type accepted from [`ResolveTenantMiddleware::authorize_tenant`] hooks.
+///
+/// Implemented for:
+/// - `()` → allow (pair with `laravel::abort_unless(..., 403)?` or `Err(...)` to deny)
+/// - `bool` → `true` allows, `false` denies with [`TenantedError::UnauthorizedTenant`] (`403`)
+/// - `Option<laravel::http::Response>` → `None` allows, `Some(response)` short-circuits immediately
+///   (e.g. `Ok(Some(Redirect::to("/login").into_response()))`)
+/// - [`TenantAuthDecision`] → explicit `Allow` / `Deny` / `Respond(response)`
+pub trait TenantAuthOutcome: Send + 'static {
+    fn into_decision(self) -> TenantAuthDecision;
+}
+
+impl TenantAuthOutcome for () {
+    fn into_decision(self) -> TenantAuthDecision {
+        TenantAuthDecision::Allow
+    }
+}
+
+impl TenantAuthOutcome for bool {
+    fn into_decision(self) -> TenantAuthDecision {
+        if self {
+            TenantAuthDecision::Allow
+        } else {
+            TenantAuthDecision::Deny
+        }
+    }
+}
+
+impl TenantAuthOutcome for Option<laravel::http::Response> {
+    fn into_decision(self) -> TenantAuthDecision {
+        match self {
+            Some(response) => TenantAuthDecision::Respond(response),
+            None => TenantAuthDecision::Allow,
+        }
+    }
+}
+
+impl TenantAuthOutcome for TenantAuthDecision {
+    fn into_decision(self) -> TenantAuthDecision {
+        self
+    }
+}
+
+/// Middleware-level tenant authorizer invoked BEFORE `TenantManager::run` opens the target
+/// tenant's database pool.
+///
+/// Executes inside `TenantManager::without_tenant(...)` (on the central/landlord connection and
+/// outside any tenant scope) so central auth, membership, and API token models can be queried
+/// directly without triggering fail-closed `NoTenant` errors.
+pub trait TenantAuthorizer: Send + Sync + 'static {
+    fn authorize<'a>(
+        &'a self,
+        request: &'a laravel::http::Request,
+        tenant: &'a str,
+    ) -> TenantAuthFuture<'a>;
+}
+
+/// Higher-ranked async closure adapter powering ergonomic `.authorize_tenant(...)` calls for both
+/// inline Rust 2024 `async |req: &Request, tenant: &str| { ... }` closures and named `async fn`
+/// functions without HRTB boilerplate.
+pub trait TenantAuthorizerFn<'a, O>: Send + Sync + 'static {
+    fn call_boxed(
+        &'a self,
+        request: &'a laravel::http::Request,
+        tenant: &'a str,
+    ) -> TenantAuthFuture<'a>;
+}
+
+impl<'a, F, Fut, O> TenantAuthorizerFn<'a, O> for F
+where
+    F: Fn(&'a laravel::http::Request, &'a str) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<O>> + Send + 'a,
+    O: TenantAuthOutcome,
+{
+    fn call_boxed(
+        &'a self,
+        request: &'a laravel::http::Request,
+        tenant: &'a str,
+    ) -> TenantAuthFuture<'a> {
+        let fut = (self)(request, tenant);
+        Box::pin(async move { Ok(fut.await?.into_decision()) })
+    }
+}
+
+struct FnTenantAuthorizer<F, O> {
+    func: F,
+    _outcome: PhantomData<fn() -> O>,
+}
+
+impl<F, O> TenantAuthorizer for FnTenantAuthorizer<F, O>
+where
+    F: for<'a> TenantAuthorizerFn<'a, O>,
+    O: TenantAuthOutcome,
+{
+    fn authorize<'a>(
+        &'a self,
+        request: &'a laravel::http::Request,
+        tenant: &'a str,
+    ) -> TenantAuthFuture<'a> {
+        self.func.call_boxed(request, tenant)
+    }
+}
+
+#[doc(hidden)]
+pub struct AuthorizerStructMarker;
+
+#[doc(hidden)]
+pub struct AuthorizerArcMarker;
+
+#[doc(hidden)]
+pub struct AuthorizerFnMarker<O>(PhantomData<fn() -> O>);
+
+/// Conversion trait allowing `.authorize_tenant(...)` to accept inline async closures, named
+/// `async fn` functions, custom [`TenantAuthorizer`] structs, or `Arc<dyn TenantAuthorizer>`.
+pub trait IntoTenantAuthorizer<Marker> {
+    fn into_tenant_authorizer(self) -> Arc<dyn TenantAuthorizer>;
+}
+
+impl<T: TenantAuthorizer> IntoTenantAuthorizer<AuthorizerStructMarker> for T {
+    fn into_tenant_authorizer(self) -> Arc<dyn TenantAuthorizer> {
+        Arc::new(self)
+    }
+}
+
+impl IntoTenantAuthorizer<AuthorizerArcMarker> for Arc<dyn TenantAuthorizer> {
+    fn into_tenant_authorizer(self) -> Arc<dyn TenantAuthorizer> {
+        self
+    }
+}
+
+impl<F, O> IntoTenantAuthorizer<AuthorizerFnMarker<O>> for F
+where
+    F: for<'a> TenantAuthorizerFn<'a, O>,
+    O: TenantAuthOutcome,
+{
+    fn into_tenant_authorizer(self) -> Arc<dyn TenantAuthorizer> {
+        Arc::new(FnTenantAuthorizer {
+            func: self,
+            _outcome: PhantomData,
+        })
+    }
+}
+
+/// Shared tenant authorization policy stored on [`crate::TenantManager`] so HTTP middleware,
+/// WebSocket/Reverb broadcast channel auth (`POST /broadcasting/auth`), and SSE endpoints all
+/// enforce the exact same authorizer and fail-closed rules.
+#[derive(Clone, Default)]
+pub struct TenantAuthPolicy {
+    pub authorizer: Option<Arc<dyn TenantAuthorizer>>,
+    pub signed_session_key: Option<String>,
+    pub allow_public_tenants: bool,
+}
+
+impl std::fmt::Debug for TenantAuthPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantAuthPolicy")
+            .field("has_authorizer", &self.authorizer.is_some())
+            .field("signed_session_key", &self.signed_session_key)
+            .field("allow_public_tenants", &self.allow_public_tenants)
+            .finish()
+    }
+}
+
 /// Native `laravel::http::Middleware` that resolves the active tenant from a request header,
-/// subdomain, or custom closure, validates it strictly, and executes downstream handlers inside
-/// `TenantManager::run` (so `Model::query()`, `create!(...)`, `db::table(...)`, `laravel::cache`,
-/// `laravel::queue`, and structured logs are all automatically tenant-scoped).
+/// subdomain, signed session, or custom closure, validates and authorizes it BEFORE opening the
+/// tenant database, and executes downstream handlers inside `TenantManager::run` (so
+/// `Model::query()`, `create!(...)`, `db::table(...)`, `laravel::cache`, `laravel::queue`, and
+/// structured logs are all automatically tenant-scoped).
 #[derive(Clone)]
 pub struct ResolveTenantMiddleware {
     pub header_name: Option<String>,
@@ -20,6 +242,10 @@ pub struct ResolveTenantMiddleware {
     pub ignored_subdomains: Vec<String>,
     pub required: bool,
     custom_resolver: Option<RequestTenantResolver>,
+    trust: TenantResolverTrust,
+    signed_session_key: Option<String>,
+    authorizer: Option<Arc<dyn TenantAuthorizer>>,
+    allow_public_tenants: bool,
 }
 
 impl std::fmt::Debug for ResolveTenantMiddleware {
@@ -30,6 +256,10 @@ impl std::fmt::Debug for ResolveTenantMiddleware {
             .field("ignored_subdomains", &self.ignored_subdomains)
             .field("required", &self.required)
             .field("has_custom_resolver", &self.custom_resolver.is_some())
+            .field("trust", &self.trust)
+            .field("signed_session_key", &self.signed_session_key)
+            .field("has_authorizer", &self.authorizer.is_some())
+            .field("allow_public_tenants", &self.allow_public_tenants)
             .finish()
     }
 }
@@ -42,6 +272,10 @@ impl Default for ResolveTenantMiddleware {
             ignored_subdomains: vec!["www".into()],
             required: true,
             custom_resolver: None,
+            trust: TenantResolverTrust::UntrustedHttp,
+            signed_session_key: None,
+            authorizer: None,
+            allow_public_tenants: false,
         }
     }
 }
@@ -49,6 +283,10 @@ impl Default for ResolveTenantMiddleware {
 impl ResolveTenantMiddleware {
     /// Resolve tenant strictly from `<tenant>.<base_domain>` subdomain (fail-closed against
     /// `X-Tenant-ID` header spoofing on apex or ignored subdomains).
+    ///
+    /// Because the `Host` header is untrusted client input, chain
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant) (or
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants) for public multi-tenant apps).
     ///
     /// Call [`.with_header_fallback("x-tenant-id")`](Self::with_header_fallback) if you
     /// explicitly want a header fallback on non-subdomain hosts (e.g. local dev or trusted API gateways).
@@ -64,10 +302,15 @@ impl ResolveTenantMiddleware {
     /// match (e.g. on apex/local hosts). Subdomain still takes precedence when matched.
     pub fn with_header_fallback(mut self, header_name: impl Into<String>) -> Self {
         self.header_name = Some(header_name.into().to_ascii_lowercase());
+        self.trust = TenantResolverTrust::UntrustedHttp;
         self
     }
 
     /// Resolve tenant exclusively from a specific HTTP header (e.g. `"x-workspace-id"`).
+    ///
+    /// Because HTTP headers are untrusted client input, chain
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant) (or
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants)).
     pub fn with_header(header_name: impl Into<String>) -> Self {
         Self {
             header_name: Some(header_name.into().to_ascii_lowercase()),
@@ -76,7 +319,35 @@ impl ResolveTenantMiddleware {
         }
     }
 
+    /// Resolve tenant from a server-signed / encrypted Laravel session key (e.g. `"active_org"`).
+    ///
+    /// Marks this resolver as [`TenantResolverTrust::SignedSession`] and `.optional()` so public
+    /// routes (`/login`, `/register`) pass through cleanly when no tenant is selected in the
+    /// session. You can still chain [`.authorize_tenant(...)`](Self::authorize_tenant) to verify
+    /// live membership / revocation on every request.
+    pub fn from_session(session_key: impl Into<String>) -> Self {
+        let key = session_key.into();
+        let key_for_closure = key.clone();
+        Self {
+            header_name: None,
+            base_domain: None,
+            ignored_subdomains: Vec::new(),
+            required: false,
+            custom_resolver: Some(Arc::new(move |req| {
+                req.session().ok()?.get::<String>(&key_for_closure)
+            })),
+            trust: TenantResolverTrust::SignedSession,
+            signed_session_key: Some(key),
+            authorizer: None,
+            allow_public_tenants: false,
+        }
+    }
+
     /// Resolve tenant using a custom closure (e.g. path prefix, authenticated user, or host map).
+    ///
+    /// Marked [`TenantResolverTrust::UntrustedHttp`] by default — chain
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant) (or
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants)).
     pub fn custom<F>(resolver: F) -> Self
     where
         F: Fn(&laravel::http::Request) -> Option<String> + Send + Sync + 'static,
@@ -87,6 +358,69 @@ impl ResolveTenantMiddleware {
             ignored_subdomains: Vec::new(),
             required: true,
             custom_resolver: Some(Arc::new(resolver)),
+            trust: TenantResolverTrust::UntrustedHttp,
+            signed_session_key: None,
+            authorizer: None,
+            allow_public_tenants: false,
+        }
+    }
+
+    /// Register a middleware-level tenant authorizer that executes on the central/landlord
+    /// connection AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database.
+    ///
+    /// Accepts:
+    /// - an inline Rust 2024 async closure (`async |req: &Request, tenant: &str| { ... }`),
+    /// - a named `async fn(&Request, &str) -> laravel::Result<O>`, or
+    /// - any [`TenantAuthorizer`] implementation.
+    ///
+    /// The return outcome `O` may be `()` (allow / error to deny), `bool` (`false` -> `403`
+    /// [`TenantedError::UnauthorizedTenant`]), `Option<laravel::http::Response>` (`Some(resp)`
+    /// short-circuits immediately), or [`TenantAuthDecision`].
+    pub fn authorize_tenant<M>(mut self, authorizer: impl IntoTenantAuthorizer<M>) -> Self {
+        self.authorizer = Some(authorizer.into_tenant_authorizer());
+        self
+    }
+
+    /// Explicitly opt in to allowing untrusted HTTP tenant resolution without an authorizer
+    /// (for intentionally public multi-tenant apps such as marketing storefronts, public docs, or
+    /// single-tenant edge deployments).
+    pub fn allow_public_tenants(mut self) -> Self {
+        self.allow_public_tenants = true;
+        self
+    }
+
+    /// Return the trust classification of this middleware's tenant resolver.
+    pub fn trust(&self) -> TenantResolverTrust {
+        self.trust
+    }
+
+    /// Return `true` if a middleware-level tenant authorizer is configured.
+    pub fn has_authorizer(&self) -> bool {
+        self.authorizer.is_some()
+    }
+
+    /// Return `true` if public (unauthenticated) multi-tenant access was explicitly opted into.
+    pub fn allows_public_tenants(&self) -> bool {
+        self.allow_public_tenants
+    }
+
+    /// Return `true` when this middleware resolves from untrusted HTTP input and has neither
+    /// `.authorize_tenant(...)` nor `.allow_public_tenants()` configured — causing tenant HTTP
+    /// requests to fail closed with [`TenantedError::MissingTenantAuthorizer`] (`500`).
+    pub fn requires_authorizer(&self) -> bool {
+        self.trust == TenantResolverTrust::UntrustedHttp
+            && self.authorizer.is_none()
+            && !self.allow_public_tenants
+    }
+
+    /// Extract the [`TenantAuthPolicy`] represented by this middleware so [`crate::TenantManager`]
+    /// can enforce the exact same policy for broadcast channel auth (`POST /broadcasting/auth`)
+    /// and [`crate::authorize_request`].
+    pub fn auth_policy(&self) -> TenantAuthPolicy {
+        TenantAuthPolicy {
+            authorizer: self.authorizer.clone(),
+            signed_session_key: self.signed_session_key.clone(),
+            allow_public_tenants: self.allow_public_tenants,
         }
     }
 
@@ -227,9 +561,39 @@ impl laravel::http::Middleware for ResolveTenantMiddleware {
     ) -> laravel::Result<laravel::http::Response> {
         let raw = self.resolve_request(&request)?;
         match raw {
-            Some(tid) => {
+            Some(raw_tid) => {
+                // 1. Validate tenant identifier strictly before authorization or DB access.
+                let tid = sanitize_tenant_id(&raw_tid)?;
+
+                // 2. Fail closed for untrusted HTTP resolvers missing both an authorizer and
+                //    explicit `.allow_public_tenants()` BEFORE opening/hydrating the tenant DB.
+                if self.requires_authorizer() {
+                    return Err(TenantedError::MissingTenantAuthorizer { tenant: tid }.into());
+                }
+
                 let manager = resolve_manager().await?;
-                manager.run(&tid, async move { Ok(next.run(request).await) }).await
+
+                // 3. Execute middleware-level tenant authorization on the central/landlord
+                //    connection BEFORE entering `manager.run(&tid, ...)` so unauthorized callers
+                //    NEVER open or hydrate the target tenant's database pool.
+                if let Some(ref authorizer) = self.authorizer {
+                    let decision = manager
+                        .without_tenant(authorizer.authorize(&request, &tid))
+                        .await?;
+                    match decision {
+                        TenantAuthDecision::Allow => {}
+                        TenantAuthDecision::Deny => {
+                            return Err(TenantedError::UnauthorizedTenant { tenant: tid }.into());
+                        }
+                        TenantAuthDecision::Respond(response) => {
+                            return Ok(response);
+                        }
+                    }
+                }
+
+                manager
+                    .run(&tid, async move { Ok(next.run(request).await) })
+                    .await
             }
             None if self.required => Err(TenantedError::MissingTenant.into()),
             None => Ok(next.run(request).await),

@@ -38,11 +38,15 @@ pub struct CreateInvoice {
 fn main() -> ExitCode {
     laravel::Application::configure()
         .with_tenancy_using(|t| {
-            t.subdomain("myapp.test").create_table("invoices", |table| {
-                table.id();
-                table.string("label").unique();
-                table.big_integer("cents");
-            });
+            // Production apps should call `.authorize_tenant(...)` (or use `.session("active_org")`).
+            // This minimal demo opts into public multi-tenant access explicitly.
+            t.subdomain("myapp.test")
+                .allow_public_tenants()
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label").unique();
+                    table.big_integer("cents");
+                });
         })
         .with_routing(|routing, _| {
             routing.routes(|r| {

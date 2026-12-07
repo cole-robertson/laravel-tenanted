@@ -12,7 +12,7 @@ pub const NO_TENANT_CONNECTION: &str =
 /// Typed tenancy errors with native `laravel-rust` HTTP status mapping.
 ///
 /// Returning any variant as a `laravel::Error` (via `?`) automatically renders the appropriate
-/// HTTP status code (`400`, `404`, `409`, or `500`) in JSON or HTML responses.
+/// HTTP status code (`400`, `403`, `404`, `409`, or `500`) in JSON or HTML responses.
 #[derive(Debug, Clone, PartialEq, Eq, laravel::errors::Status)]
 pub enum TenantedError {
     /// Code requiring an active tenant ran outside a tenant scope (`laravel_tenanted::run` / middleware).
@@ -26,6 +26,16 @@ pub enum TenantedError {
     /// A tenant identifier failed strict InfoSec validation (`[a-z0-9_-]`, 1..=63 chars, no traversal).
     #[status(400)]
     InvalidTenantId { raw: String, reason: String },
+
+    /// The request was not authorized to access the resolved tenant.
+    #[status(403)]
+    UnauthorizedTenant { tenant: String },
+
+    /// An untrusted HTTP tenant resolver (subdomain, header, or custom resolver) resolved a tenant
+    /// without `.authorize_tenant(...)` or explicit `.allow_public_tenants()` configured.
+    /// Fails closed before opening the tenant database to prevent accidental cross-tenant access.
+    #[status(500)]
+    MissingTenantAuthorizer { tenant: String },
 
     /// A tenant database does not exist and `auto_create(false)` prevented implicit provisioning.
     #[status(404)]
@@ -82,6 +92,13 @@ impl fmt::Display for TenantedError {
             Self::InvalidTenantId { raw, reason } => {
                 write!(f, "invalid tenant_id {raw:?}: {reason}")
             }
+            Self::UnauthorizedTenant { tenant } => {
+                write!(f, "unauthorized access to tenant `{tenant}`")
+            }
+            Self::MissingTenantAuthorizer { tenant } => write!(
+                f,
+                "refusing to open tenant `{tenant}` from untrusted HTTP input without a tenant authorizer — configure `.authorize_tenant(...)`, use `.session(...)`, or explicitly opt in with `.allow_public_tenants()`"
+            ),
             Self::TenantNotFound { tenant } => {
                 write!(f, "tenant `{tenant}` does not exist")
             }

@@ -26,6 +26,8 @@
 //!     .run();
 //! ```
 
+use std::sync::Arc;
+
 use laravel::config::cache::StoreConfig;
 use laravel::db::AnyTransaction;
 use laravel::db::schema::Blueprint;
@@ -33,8 +35,8 @@ use laravel::foundation::ApplicationBuilder;
 
 use crate::cache::TenantedCacheSettings;
 use crate::config::{IntoTenantMigration, MigrationFuture, TenantConfig};
-use crate::middleware::ResolveTenantMiddleware;
-use crate::provider::TenantedServiceProvider;
+use crate::middleware::{IntoTenantAuthorizer, ResolveTenantMiddleware, TenantAuthorizer};
+use crate::provider::{MiddlewareTarget, TenantedServiceProvider};
 
 /// Ergonomic fluent builder passed to [`WithTenancy::with_tenancy_using`].
 ///
@@ -48,7 +50,9 @@ use crate::provider::TenantedServiceProvider;
 pub struct TenancyBuilder {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
-    web_middleware_group: bool,
+    middleware_target: MiddlewareTarget,
+    authorizer: Option<Arc<dyn TenantAuthorizer>>,
+    allow_public_tenants: bool,
     auto_cache: bool,
     set_default_cache: bool,
     allow_untenanted_cache: bool,
@@ -103,7 +107,9 @@ impl TenancyBuilder {
         Self {
             config,
             middleware: Some(mw),
-            web_middleware_group: false,
+            middleware_target: MiddlewareTarget::Global,
+            authorizer: None,
+            allow_public_tenants: false,
             auto_cache: true,
             set_default_cache: true,
             allow_untenanted_cache: false,
@@ -192,22 +198,57 @@ impl TenancyBuilder {
     /// Resolve tenants from a signed Laravel session key (e.g. `"active_org"`), automatically
     /// attaching to the `web` middleware group (after `StartSession`) — ideal for Inertia / React
     /// org & account switchers and super-admin workspace switching!
+    ///
+    /// Signed session resolution is trusted by default, and you can still stack
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant) for live membership/revocation re-checks.
     pub fn session(&mut self, session_key: impl Into<String>) -> &mut Self {
-        let key = session_key.into();
-        self.middleware = Some(
-            ResolveTenantMiddleware::custom(move |req| {
-                req.session().ok()?.get::<String>(&key)
-            })
-            .optional(),
-        );
-        self.web_middleware_group = true;
+        self.middleware = Some(ResolveTenantMiddleware::from_session(session_key));
+        self.middleware_target = self.middleware_target.add_web();
+        self
+    }
+
+    /// Register a middleware-level tenant authorizer that runs on the central/landlord connection
+    /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
+    ///
+    /// Required for untrusted HTTP resolvers (`subdomain`, `header`, `resolve_tenant`, `from_env`)
+    /// unless you explicitly opt in with [`.allow_public_tenants()`](Self::allow_public_tenants).
+    /// Also works stacked with [`.session(...)`](Self::session) for live membership re-checks.
+    pub fn authorize_tenant<M>(&mut self, authorizer: impl IntoTenantAuthorizer<M>) -> &mut Self {
+        self.authorizer = Some(authorizer.into_tenant_authorizer());
+        self
+    }
+
+    /// Explicitly opt in to allowing untrusted HTTP tenant resolution without a tenant authorizer
+    /// (for intentionally public multi-tenant apps such as marketing storefronts, public docs, or
+    /// single-tenant edge demos).
+    pub fn allow_public_tenants(&mut self) -> &mut Self {
+        self.allow_public_tenants = true;
         self
     }
 
     /// Attach `ResolveTenantMiddleware` to the `web` middleware group (running after `StartSession`)
     /// instead of the global middleware stack.
+    ///
+    /// If your app also defines `/api/...` routes, prefer
+    /// [`.on_web_and_api_middleware()`](Self::on_web_and_api_middleware) so API routes receive the
+    /// exact same tenant scoping and authorization.
     pub fn on_web_middleware(&mut self) -> &mut Self {
-        self.web_middleware_group = true;
+        self.middleware_target = self.middleware_target.add_web();
+        self
+    }
+
+    /// Attach `ResolveTenantMiddleware` to the `api` middleware group instead of the global
+    /// middleware stack.
+    pub fn on_api_middleware(&mut self) -> &mut Self {
+        self.middleware_target = self.middleware_target.add_api();
+        self
+    }
+
+    /// Attach `ResolveTenantMiddleware` (with the same `authorize_tenant` hook) to BOTH the `web`
+    /// and `api` middleware groups so Inertia/session web routes AND Bearer-token API routes are
+    /// both automatically tenant-scoped and authorized in one call.
+    pub fn on_web_and_api_middleware(&mut self) -> &mut Self {
+        self.middleware_target = MiddlewareTarget::WebAndApi;
         self
     }
 
@@ -436,9 +477,18 @@ impl TenancyBuilder {
         if let Some(mw) = self.middleware {
             provider = provider.with_middleware(mw);
         }
-        if self.web_middleware_group {
-            provider = provider.on_web_middleware();
+        if let Some(auth) = self.authorizer {
+            provider = provider.authorize_tenant(auth);
         }
+        if self.allow_public_tenants {
+            provider = provider.allow_public_tenants();
+        }
+        provider = match self.middleware_target {
+            MiddlewareTarget::Global => provider,
+            MiddlewareTarget::Web => provider.on_web_middleware(),
+            MiddlewareTarget::Api => provider.on_api_middleware(),
+            MiddlewareTarget::WebAndApi => provider.on_web_and_api_middleware(),
+        };
         if !self.register_commands {
             provider = provider.without_commands();
         }

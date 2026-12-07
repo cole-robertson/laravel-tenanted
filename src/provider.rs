@@ -11,7 +11,34 @@ use crate::cache::{TenantCacheEpochs, TenantedCacheSettings, TenantedCacheStore}
 use crate::commands;
 use crate::config::TenantConfig;
 use crate::manager::{TenantManager, set_global_manager};
-use crate::middleware::ResolveTenantMiddleware;
+use crate::middleware::{
+    IntoTenantAuthorizer, ResolveTenantMiddleware, TenantAuthPolicy, TenantAuthorizer,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MiddlewareTarget {
+    #[default]
+    Global,
+    Web,
+    Api,
+    WebAndApi,
+}
+
+impl MiddlewareTarget {
+    pub(crate) fn add_web(self) -> Self {
+        match self {
+            Self::Api | Self::WebAndApi => Self::WebAndApi,
+            Self::Global | Self::Web => Self::Web,
+        }
+    }
+
+    pub(crate) fn add_api(self) -> Self {
+        match self {
+            Self::Web | Self::WebAndApi => Self::WebAndApi,
+            Self::Global | Self::Api => Self::Api,
+        }
+    }
+}
 
 /// First-party-style `laravel-rust` ServiceProvider for database-per-tenant applications.
 ///
@@ -19,14 +46,17 @@ use crate::middleware::ResolveTenantMiddleware;
 /// - `TenantManager` as a container singleton (`Inject<TenantManager>` works in controllers, jobs,
 ///   listeners, and commands — with complete per-`Application` isolation in tests!)
 /// - `ResolveTenantMiddleware` (when configured via `.resolve_from_subdomain(...)`,
-///   `.resolve_from_header(...)`, or `.with_middleware(...)`)
+///   `.resolve_from_header(...)`, `.resolve_from_session(...)`, `.resolve_tenant(...)`, or
+///   `.with_middleware(...)`)
 /// - The `"tenanted"` `laravel::cache` driver (`app.cache().extend("tenanted", ...)`)
 /// - Native Artisan commands (`tenant:create`, `tenant:migrate`, `tenant:list`, `tenant:evict`, `tenant:delete`)
 /// - Fail-closed `require_tenant` guard at boot time when enabled on [`TenantConfig`]
 pub struct TenantedServiceProvider {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
-    web_middleware_group: bool,
+    middleware_target: MiddlewareTarget,
+    authorizer: Option<Arc<dyn TenantAuthorizer>>,
+    allow_public_tenants: bool,
     register_commands: bool,
     register_cache_driver: bool,
     trust_subdomain_hosts: bool,
@@ -38,7 +68,9 @@ impl TenantedServiceProvider {
         Self {
             config,
             middleware: None,
-            web_middleware_group: false,
+            middleware_target: MiddlewareTarget::Global,
+            authorizer: None,
+            allow_public_tenants: false,
             register_commands: true,
             register_cache_driver: true,
             trust_subdomain_hosts: true,
@@ -46,13 +78,17 @@ impl TenantedServiceProvider {
         }
     }
 
-    /// Attach a pre-configured [`ResolveTenantMiddleware`] to the global HTTP middleware stack.
+    /// Attach a pre-configured [`ResolveTenantMiddleware`] to the HTTP middleware stack.
     pub fn with_middleware(mut self, mw: ResolveTenantMiddleware) -> Self {
         self.middleware = Some(mw);
         self
     }
 
-    /// Resolve tenants from `<tenant>.<base_domain>` subdomains (with `X-Tenant-ID` header fallback).
+    /// Resolve tenants strictly from `<tenant>.<base_domain>` subdomains.
+    ///
+    /// Pair with [`.authorize_tenant(...)`](Self::authorize_tenant) (or
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants) for public multi-tenant apps),
+    /// otherwise tenant HTTP requests fail closed with `500 MissingTenantAuthorizer`.
     pub fn with_subdomain(mut self, base_domain: impl Into<String>) -> Self {
         self.middleware = Some(ResolveTenantMiddleware::with_subdomain(base_domain));
         self
@@ -64,6 +100,10 @@ impl TenantedServiceProvider {
     }
 
     /// Resolve tenants from a specific HTTP header (e.g. `"x-tenant-id"`).
+    ///
+    /// Pair with [`.authorize_tenant(...)`](Self::authorize_tenant) (or
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants)), otherwise tenant HTTP requests
+    /// fail closed with `500 MissingTenantAuthorizer`.
     pub fn resolve_from_header(mut self, header_name: impl Into<String>) -> Self {
         self.middleware = Some(ResolveTenantMiddleware::with_header(header_name));
         self
@@ -72,6 +112,10 @@ impl TenantedServiceProvider {
     /// Resolve tenants using a custom closure (exact Rust equivalent of `activerecord-tenanted`'s
     /// `tenant_resolver = ->(request) { ... }`). Returns `None` for non-tenant routes (which pass
     /// through untenanted so public/health/signup routes work while tenant routes fail closed).
+    ///
+    /// Pair with [`.authorize_tenant(...)`](Self::authorize_tenant) (or
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants)), otherwise tenant HTTP requests
+    /// fail closed with `500 MissingTenantAuthorizer`.
     pub fn resolve_tenant<F>(mut self, resolver: F) -> Self
     where
         F: Fn(&laravel::http::Request) -> Option<String> + Send + Sync + 'static,
@@ -83,22 +127,52 @@ impl TenantedServiceProvider {
     /// Resolve tenants from a signed Laravel session key (e.g. `"active_org"`), automatically
     /// attaching the middleware to the `web` middleware group so it runs AFTER `StartSession`
     /// (ideal for Inertia / web org switchers and super-admin workspace switching).
+    ///
+    /// Signed session resolution is trusted by default, and you can also stack
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant) for live membership/revocation re-checks.
     pub fn resolve_from_session(mut self, session_key: impl Into<String>) -> Self {
-        let key = session_key.into();
-        self.middleware = Some(
-            ResolveTenantMiddleware::custom(move |req| {
-                req.session().ok()?.get::<String>(&key)
-            })
-            .optional(),
-        );
-        self.web_middleware_group = true;
+        self.middleware = Some(ResolveTenantMiddleware::from_session(session_key));
+        self.middleware_target = self.middleware_target.add_web();
+        self
+    }
+
+    /// Register a middleware-level tenant authorizer that runs on the central/landlord connection
+    /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
+    pub fn authorize_tenant<M>(mut self, authorizer: impl IntoTenantAuthorizer<M>) -> Self {
+        self.authorizer = Some(authorizer.into_tenant_authorizer());
+        self
+    }
+
+    /// Explicitly opt in to allowing untrusted HTTP tenant resolution without a tenant authorizer
+    /// (for public multi-tenant apps such as marketing storefronts, public docs, or edge demos).
+    pub fn allow_public_tenants(mut self) -> Self {
+        self.allow_public_tenants = true;
         self
     }
 
     /// Attach `ResolveTenantMiddleware` to the `web` middleware group (running after `StartSession`
     /// and cookie encryption) instead of the global middleware stack.
+    ///
+    /// If your app also serves `/api/...` routes, prefer
+    /// [`.on_web_and_api_middleware()`](Self::on_web_and_api_middleware) so API routes are covered
+    /// by the same tenant middleware and authorizer.
     pub fn on_web_middleware(mut self) -> Self {
-        self.web_middleware_group = true;
+        self.middleware_target = self.middleware_target.add_web();
+        self
+    }
+
+    /// Attach `ResolveTenantMiddleware` to the `api` middleware group instead of the global
+    /// middleware stack.
+    pub fn on_api_middleware(mut self) -> Self {
+        self.middleware_target = self.middleware_target.add_api();
+        self
+    }
+
+    /// Attach `ResolveTenantMiddleware` (with the same `authorize_tenant` hook) to BOTH the `web`
+    /// and `api` middleware groups — ensuring Inertia/session web routes AND Bearer-token API
+    /// routes are both automatically tenant-scoped and authorized.
+    pub fn on_web_and_api_middleware(mut self) -> Self {
+        self.middleware_target = MiddlewareTarget::WebAndApi;
         self
     }
 
@@ -127,11 +201,33 @@ impl TenantedServiceProvider {
         self.install_global = true;
         self
     }
+
+    fn effective_middleware(&self) -> Option<ResolveTenantMiddleware> {
+        let mut mw = self.middleware.clone()?;
+        if let Some(ref auth) = self.authorizer {
+            mw = mw.authorize_tenant(Arc::clone(auth));
+        }
+        if self.allow_public_tenants {
+            mw = mw.allow_public_tenants();
+        }
+        Some(mw)
+    }
+
+    fn effective_auth_policy(&self) -> TenantAuthPolicy {
+        if let Some(mw) = self.effective_middleware() {
+            return mw.auth_policy();
+        }
+        TenantAuthPolicy {
+            authorizer: self.authorizer.clone(),
+            signed_session_key: None,
+            allow_public_tenants: self.allow_public_tenants,
+        }
+    }
 }
 
 impl ServiceProvider for TenantedServiceProvider {
     fn register(&self, app: &mut Registrar) {
-        if let Some(ref mw) = self.middleware {
+        if let Some(mw) = self.effective_middleware() {
             if self.trust_subdomain_hosts
                 && let Some(ref base) = mw.base_domain
             {
@@ -148,13 +244,30 @@ impl ServiceProvider for TenantedServiceProvider {
                 }
                 app.middleware().trust_hosts(hosts);
             }
-            if self.web_middleware_group {
-                let mw_clone = mw.clone();
-                app.middleware().web(move |web| {
-                    web.append(mw_clone);
-                });
-            } else {
-                app.middleware().append(mw.clone());
+            match self.middleware_target {
+                MiddlewareTarget::Global => {
+                    app.middleware().append(mw);
+                }
+                MiddlewareTarget::Web => {
+                    app.middleware().web(move |web| {
+                        web.append(mw);
+                    });
+                }
+                MiddlewareTarget::Api => {
+                    app.middleware().api(move |api| {
+                        api.append(mw);
+                    });
+                }
+                MiddlewareTarget::WebAndApi => {
+                    let mw_web = mw.clone();
+                    app.middleware()
+                        .web(move |web| {
+                            web.append(mw_web);
+                        })
+                        .api(move |api| {
+                            api.append(mw);
+                        });
+                }
             }
         }
 
@@ -186,17 +299,34 @@ impl ServiceProvider for TenantedServiceProvider {
         }
 
         let cfg = self.config.clone();
+        let auth_policy = self.effective_auth_policy();
         app.singleton(move |container: Container| {
             let cfg = cfg.clone();
             let epochs = Arc::clone(&cache_epochs);
+            let auth_policy = auth_policy.clone();
             async move {
                 let db: Arc<DatabaseManager> = container.resolve::<DatabaseManager>().await?;
-                Ok(TenantManager::new_with_cache_epochs(db, cfg, epochs))
+                Ok(TenantManager::new_with_runtime(
+                    db,
+                    cfg,
+                    epochs,
+                    auth_policy,
+                ))
             }
         });
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        if let Some(mw) = self.effective_middleware()
+            && mw.requires_authorizer()
+        {
+            tracing::warn!(
+                header = ?mw.header_name,
+                base_domain = ?mw.base_domain,
+                "laravel-tenanted: ResolveTenantMiddleware resolves tenants from untrusted HTTP input without `.authorize_tenant(...)` or `.allow_public_tenants()`. Tenant HTTP requests will fail closed with 500 MissingTenantAuthorizer until one is configured."
+            );
+        }
+
         // Eagerly resolve the singleton so `require_tenant` fail-closed mode is armed before the
         // first request, job, or console command executes.
         let mgr: Arc<TenantManager> = app.resolve::<TenantManager>().await?;

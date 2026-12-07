@@ -2,6 +2,20 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [Unreleased - 0.3.0]
+
+### Breaking Security Hardening
+- **Fail-closed untrusted HTTP tenant resolution (`TenantedError::MissingTenantAuthorizer`, HTTP `500`)**: Untrusted HTTP resolvers (`subdomain`, `header`, `resolve_tenant`, `from_env`) now refuse to open a tenant database in **all** environments unless you configure `.authorize_tenant(...)`, switch to signed-session resolution (`.session("active_org")` / `ResolveTenantMiddleware::from_session(...)`), or explicitly opt in to public multi-tenant access with `.allow_public_tenants()`. `TenantedServiceProvider::boot` also logs a clear `tracing::warn!` if an untrusted resolver is booted without authorization.
+
+### Added
+- **First-class middleware-level tenant authorization (`.authorize_tenant(...)`)**: Available on `TenancyBuilder`, `TenantedServiceProvider`, and `ResolveTenantMiddleware`. Accepts inline Rust 2024 async closures (`async |req: &Request, tenant: &str| { ... }`), named `async fn`s, or custom `TenantAuthorizer` implementations, supporting `TenantAuthOutcome` returns for `()`, `bool` (`false` -> `403 TenantedError::UnauthorizedTenant`), `Option<laravel::http::Response>` (short-circuit e.g. `302 Redirect`), and `TenantAuthDecision`. Always executes on the central/landlord connection (`without_tenant`) AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
+- **Automatic Web + API middleware coverage**: Added `.on_api_middleware()` and `.on_web_and_api_middleware()` on `TenancyBuilder` and `TenantedServiceProvider` so apps with both Inertia/session web routes and Bearer-token `/api/...` routes share the exact same `ResolveTenantMiddleware` and `authorize_tenant` hook.
+- **Fail-closed tenant-scoped broadcasting & WebSocket channels (`laravel_tenanted::broadcast`)**:
+  - `TenantManager::authorize_request(&request, &tenant)` & top-level `laravel_tenanted::authorize_request(&request, &tenant)` reuse the app's single configured `TenantAuthPolicy` across HTTP, SSE, and WebSocket channel auth.
+  - Fail-closed tenant-prefixed channel/topic helpers: `broadcast::private`, `presence`, `topic`, `channel_name` (fail closed with `NoTenant` outside a tenant scope) plus explicit `private_for`, `presence_for`, `topic_for`, `channel_name_for`.
+  - `TenantedChannelsExt` on `laravel::broadcast::Channels` (`tenanted_private`, `tenanted_presence`): registers `tenant.{_tenanted_id}.<pattern>`, runs the app's configured tenant authorizer (or signed-session match) on `POST /broadcasting/auth` BEFORE opening the tenant DB, and executes the user's channel handler inside `TenantManager::run(&tenant, ...)`.
+- **Reusable cross-tenant isolation test harness (`laravel_tenanted::testing`)**: Added `TenantIsolationAudit`, `TenantAuditReport`, `TenantRouteProbe`, `tenant_parameterized_routes`, and `routes_missing_tenant_middleware` to introspect `app.routes()`, catch missing middleware coverage on `/api/...` routes, and verify cross-tenant rejection across every route in a few lines.
+
 ## [0.2.4] - 2026-12-06
 
 ### Added
