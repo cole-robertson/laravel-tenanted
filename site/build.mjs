@@ -144,7 +144,14 @@ ${THEME_BOOT}
 <meta property="og:title" content="${esc(title)}">
 <meta property="og:description" content="${esc(description)}">
 <meta property="og:url" content="${url}">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="${SITE}/og-image.png">
+<meta property="og:image:width" content="1600">
+<meta property="og:image:height" content="900">
+<meta property="og:image:alt" content="tenanted.dev — Database-per-tenant for Laravel for Rust">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${esc(title)}">
+<meta name="twitter:description" content="${esc(description)}">
+<meta name="twitter:image" content="${SITE}/og-image.png">
 <meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -515,6 +522,7 @@ out('search.json', JSON.stringify(searchIndex));
 cpSync(join(here, 'src', 'site.css'), join(dist, 'assets', 'site.css'));
 cpSync(join(here, 'src', 'site.js'), join(dist, 'assets', 'site.js'));
 cpSync(join(here, 'src', 'favicon.svg'), join(dist, 'favicon.svg'));
+cpSync(join(here, 'src', 'og-image.png'), join(dist, 'og-image.png'));
 out('_headers', `/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n`);
 out('robots.txt', `User-agent: *\nAllow: /\nSitemap: ${SITE}/sitemap.xml\n`);
 out('llms.txt', readFileSync(join(root, 'docs', 'llms.txt'), 'utf8'));
