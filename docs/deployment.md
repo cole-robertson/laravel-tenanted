@@ -119,6 +119,7 @@ docker run -d --name my-saas \
 
 ## 6. Production Checklist
 
+- **Authorize tenant entry** — configure `t.authorize(|request, tenant| ...)` so a signed-in user can only enter tenants they belong to. With HTTP resolution configured and no authorizer, the app refuses to boot when `APP_ENV=production`; `.allow_unauthorized_tenants()` is the explicit opt-out for public or single-tenant apps.
 - **Keep fail-closed mode enabled** — `.with_tenancy()` enables `require_tenant` by default (or call `TenantConfig::require_tenant()` if registering manually), guaranteeing no controller, job, or command can accidentally query a tenanted model outside a tenant scope.
 - **Keep `.auto_create(false)` in production** — `.with_tenancy()` sets `auto_create(false)` automatically when `APP_ENV=production`, preventing random bots hitting `spam1234.myapp.com` from creating thousands of empty tenant databases on disk! Provision customers explicitly during onboarding via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
 - **Size `max_open_tenants`** — Each open SQLite pool keeps a handful of file descriptors (`max_connections_per_tenant`) and SQLite page cache in RAM. `64`–`256` works smoothly on 512 MB–2 GB containers; raise `ulimit -n` if you run higher.

@@ -5,7 +5,8 @@
 //!
 //! // Zero-config (1 line!): reads env vars / APP_URL, enables fail-closed `require_tenant()`,
 //! // registers `ResolveTenantMiddleware` + `TrustHosts`, sets up `"tenanted"` cache, and
-//! // registers all 5 `tenant:*` Artisan commands:
+//! // registers all 5 `tenant:*` Artisan commands. With no authorizer it only boots outside
+//! // production, so real apps use `with_tenancy_using` + `authorize(...)`:
 //! laravel::Application::configure()
 //!     .with_tenancy()
 //!     .with_routing(...)
@@ -15,6 +16,11 @@
 //! laravel::Application::configure()
 //!     .with_tenancy_using(|t| {
 //!         t.subdomain("myapp.com")
+//!             .on_web_middleware()
+//!             .authorize(|request, tenant| Box::pin(async move {
+//!                 let Some(user) = request.user::<User>().await? else { return Ok(false) };
+//!                 user.belongs_to_org(tenant).await
+//!             }))
 //!             .auto_create(false)
 //!             .create_table("invoices", |table| {
 //!                 table.id();
@@ -33,7 +39,7 @@ use laravel::foundation::ApplicationBuilder;
 
 use crate::cache::TenantedCacheSettings;
 use crate::config::{IntoTenantMigration, MigrationFuture, TenantConfig};
-use crate::middleware::ResolveTenantMiddleware;
+use crate::middleware::{AuthorizeFuture, ResolveTenantMiddleware, TenantAuthorization};
 use crate::provider::TenantedServiceProvider;
 
 /// Ergonomic fluent builder passed to [`WithTenancy::with_tenancy_using`].
@@ -45,9 +51,14 @@ use crate::provider::TenantedServiceProvider;
 ///   `X-Tenant-ID` header fallback, ignoring `www`/`api`/`admin`, optional so public routes work)
 /// - `"tenanted"` cache store auto-registered and set as default cache store
 /// - All 5 `tenant:*` Artisan commands auto-registered
+///
+/// Tenant **authorization** has no default: call [`authorize`](Self::authorize) (or, for public /
+/// single-tenant apps, [`allow_unauthorized_tenants`](Self::allow_unauthorized_tenants)), otherwise
+/// the app refuses to boot in production.
 pub struct TenancyBuilder {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
+    authorization: TenantAuthorization,
     web_middleware_group: bool,
     auto_cache: bool,
     set_default_cache: bool,
@@ -103,6 +114,7 @@ impl TenancyBuilder {
         Self {
             config,
             middleware: Some(mw),
+            authorization: TenantAuthorization::Unconfigured,
             web_middleware_group: false,
             auto_cache: true,
             set_default_cache: true,
@@ -218,6 +230,52 @@ impl TenancyBuilder {
         F: Fn(&laravel::http::Request) -> Option<String> + Send + Sync + 'static,
     {
         self.middleware = Some(ResolveTenantMiddleware::custom(resolver).optional());
+        self
+    }
+
+    /// Authorize every resolved tenant before the request enters it.
+    ///
+    /// The callback receives the request and the sanitized tenant ID and returns `Ok(true)` to
+    /// allow or `Ok(false)` to deny. Denied requests get `404 Not Found` (same as a tenant that
+    /// doesn't exist), never reach the handler, and never open — or, with `auto_create(true)`,
+    /// create — the tenant database. It runs on the central connection, outside any tenant scope,
+    /// and applies to whichever resolver is configured regardless of call order.
+    ///
+    /// Required in production unless you opt out with
+    /// [`allow_unauthorized_tenants`](Self::allow_unauthorized_tenants): every resolution source
+    /// (subdomain, header, path, session) is client-controlled.
+    ///
+    /// ```rust,ignore
+    /// t.subdomain("myapp.com")
+    ///     .on_web_middleware() // run after StartSession so `request.user()` sees the session
+    ///     .authorize(|request, tenant| {
+    ///         Box::pin(async move {
+    ///             let Some(user) = request.user::<User>().await? else { return Ok(false) };
+    ///             Membership::query()
+    ///                 .where_eq(Membership::user_id, user.id)
+    ///                 .where_eq(Membership::org_slug, tenant)
+    ///                 .exists()
+    ///                 .await
+    ///         })
+    ///     });
+    /// ```
+    pub fn authorize<F>(&mut self, authorizer: F) -> &mut Self
+    where
+        F: for<'a> Fn(&'a laravel::http::Request, &'a str) -> AuthorizeFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.authorization = TenantAuthorization::Authorizer(std::sync::Arc::new(authorizer));
+        self
+    }
+
+    /// Explicitly opt out of tenant authorization: any client that names a tenant enters it.
+    ///
+    /// Only for public per-tenant sites (e.g. `acme.myapp.com` is a public storefront) or
+    /// single-tenant / on-prem deployments. Prefer [`authorize`](Self::authorize).
+    pub fn allow_unauthorized_tenants(&mut self) -> &mut Self {
+        self.authorization = TenantAuthorization::AllowAll;
         self
     }
 
@@ -432,7 +490,8 @@ impl TenancyBuilder {
         let allow_untenanted_cache = self.allow_untenanted_cache;
         let ctx_key = self.config.context_key.clone();
 
-        let mut provider = TenantedServiceProvider::new(self.config);
+        let mut provider =
+            TenantedServiceProvider::new(self.config).with_authorization(self.authorization);
         if let Some(mw) = self.middleware {
             provider = provider.with_middleware(mw);
         }

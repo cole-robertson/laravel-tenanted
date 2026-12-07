@@ -228,7 +228,8 @@ async fn http_middleware_subdomain_header_typed_errors_and_auto_create_false() {
                 .with_middleware(
                     ResolveTenantMiddleware::with_subdomain("rebulk.app")
                         .with_header_fallback("x-tenant-id")
-                        .ignore_subdomains(["www", "api"]),
+                        .ignore_subdomains(["www", "api"])
+                        .allow_unauthorized_tenants(),
                 ),
             );
         })
@@ -590,7 +591,8 @@ async fn optional_custom_resolver_transactions_and_tenancy_cache_wrapper() {
                         .require_tenant()
                         .migration("CREATE TABLE invoices (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, cents INTEGER NOT NULL)"),
                 )
-                .resolve_tenant(|req| req.header("x-custom-workspace").map(|s| s.to_owned())),
+                .resolve_tenant(|req| req.header("x-custom-workspace").map(|s| s.to_owned()))
+                .allow_unauthorized_tenants(),
             );
         })
         .with_routing(|routing, _| {
@@ -716,7 +718,8 @@ async fn route_model_binding_unique_validation_and_tenant_delete_command() {
         .with_providers(|p| {
             p.add(
                 TenantedServiceProvider::new(invoice_config(&temp).require_tenant())
-                    .resolve_from_header("x-tenant-id"),
+                    .resolve_from_header("x-tenant-id")
+                    .allow_unauthorized_tenants(),
             );
         })
         .with_events(move |events, _| {
@@ -825,6 +828,7 @@ async fn automagic_with_tenancy_using_wires_db_cache_middleware_migrations_and_c
     let app = laravel::Application::configure()
         .replace_env(Env::default())
         .with_tenancy_using(|t| {
+            t.allow_unauthorized_tenants();
             t.database(tpl)
                 .subdomain("saas.test")
                 .create_table("invoices", |table| {
@@ -922,6 +926,7 @@ async fn list_tenants_async_offloads_lister_to_blocking_pool_for_all_callers() {
     let app = laravel::Application::configure()
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
+            t.allow_unauthorized_tenants();
             t.database(tpl)
                 .create_table("invoices", |table| {
                     table.id();
@@ -1015,6 +1020,7 @@ async fn list_tenants_async_offloads_lister_to_blocking_pool_for_all_callers() {
     let err_app = laravel::Application::configure()
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
+            t.allow_unauthorized_tenants();
             t.database(err_temp.config().url_template)
                 .discover_tenants(|| Err(laravel::Error::msg("s3 list_objects_v2 failed")));
         })
@@ -1036,6 +1042,7 @@ async fn migrate_all_report_and_continue_on_error_cli_survive_broken_tenant() {
         laravel::Application::configure()
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
+                t.allow_unauthorized_tenants();
                 t.database(tpl).create_table("invoices", |table| {
                     table.id();
                     table.string("label");
@@ -1048,6 +1055,7 @@ async fn migrate_all_report_and_continue_on_error_cli_survive_broken_tenant() {
         laravel::Application::configure()
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
+                t.allow_unauthorized_tenants();
                 t.database(tpl)
                     .create_table("invoices", |table| {
                         table.id();
@@ -1201,6 +1209,7 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
     let app = laravel::Application::configure()
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
+            t.allow_unauthorized_tenants();
             t.database(tpl)
                 .create_table("invoices", |table| {
                     table.id();
@@ -1260,6 +1269,7 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
         let app_v1 = laravel::Application::configure()
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
+                t.allow_unauthorized_tenants();
                 t.database(existing_tpl).create_table("invoices", |table| {
                     table.id();
                     table.string("label");
@@ -1286,6 +1296,7 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
         let app_v2 = laravel::Application::configure()
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
+                t.allow_unauthorized_tenants();
                 t.database(existing_tpl2)
                     .create_table("invoices", |table| {
                         table.id();

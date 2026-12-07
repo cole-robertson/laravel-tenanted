@@ -44,7 +44,9 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 | `with_header_fallback` | `t.with_header_fallback("x-tenant-id")` | Explicitly opts in to an HTTP header fallback when subdomain resolution does not match (e.g. local dev or trusted API gateway). |
 | `header` | `t.header("x-tenant-id")` | Resolves tenants from a custom HTTP header. |
 | `session` | `t.session("active_org")` | Resolves tenants from a Laravel session key (ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. |
-| `resolve_tenant` | `t.resolve_tenant(\|req\| Box::pin(async move { ... }))` | Custom async tenant resolver closure (e.g. custom customer domains, JWT claims, API keys). |
+| `resolve_tenant` | `t.resolve_tenant(\|req\| ...)` | Custom tenant resolver closure returning `Option<String>` (e.g. path prefixes, custom customer domains, JWT claims). |
+| `authorize` | `t.authorize(\|req, tenant\| Box::pin(async move { ... }))` | Decides whether the request may enter the resolved tenant (`Ok(false)` → `404`, before the tenant DB is opened). **Required in production** unless you call `allow_unauthorized_tenants()`. See [Tenant Authorization](resolution-and-routing.md#tenant-authorization-authorize). |
+| `allow_unauthorized_tenants` | `t.allow_unauthorized_tenants()` | Explicit opt-out: any client that names a tenant enters it. Only for public per-tenant sites, single-tenant deployments, demos, and tests. |
 | `ignore_subdomains` | `t.ignore_subdomains(["www", "api", "admin", "status"])` | Subdomains treated as central/untenanted (defaults to `["www", "api", "admin"]`). |
 | `require_http_tenant` | `t.require_http_tenant()` | Rejects every HTTP request without a resolved tenant (`400` / `404`), instead of leaving public routes untenanted. |
 | `on_web_middleware` | `t.on_web_middleware()` | Attaches tenant middleware to the `web` group (after sessions/cookies) instead of global middleware. |
@@ -101,7 +103,7 @@ LITEBUCKET_ENCRYPTION_KEY=pass:replace-with-a-strong-secret-passphrase
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
-laravel-tenanted = "0.2"
+laravel-tenanted = "0.3"
 laravel-litebucket = "0.2"
 ```
 
@@ -227,7 +229,7 @@ Application::configure()
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.3", default-features = false, features = ["postgres"] }
 ```
 
 ```rust

@@ -11,7 +11,10 @@ use crate::cache::{TenantCacheEpochs, TenantedCacheSettings, TenantedCacheStore}
 use crate::commands;
 use crate::config::TenantConfig;
 use crate::manager::{TenantManager, set_global_manager};
-use crate::middleware::ResolveTenantMiddleware;
+use crate::error::TenantedError;
+use crate::middleware::{
+    AuthorizeFuture, ResolveTenantMiddleware, TenantAuthorization, is_production_env,
+};
 
 /// First-party-style `laravel-rust` ServiceProvider for database-per-tenant applications.
 ///
@@ -23,9 +26,15 @@ use crate::middleware::ResolveTenantMiddleware;
 /// - The `"tenanted"` `laravel::cache` driver (`app.cache().extend("tenanted", ...)`)
 /// - Native Artisan commands (`tenant:create`, `tenant:migrate`, `tenant:list`, `tenant:evict`, `tenant:delete`)
 /// - Fail-closed `require_tenant` guard at boot time when enabled on [`TenantConfig`]
+/// - Fail-closed tenant **authorization** check at boot: when HTTP tenant resolution is configured
+///   but neither [`authorize`](Self::authorize) nor
+///   [`allow_unauthorized_tenants`](Self::allow_unauthorized_tenants) is set, booting fails with
+///   [`TenantedError::AuthorizationNotConfigured`] in production (`APP_ENV=production`, the
+///   laravel-rust default) and logs a warning in every other environment.
 pub struct TenantedServiceProvider {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
+    authorization: TenantAuthorization,
     web_middleware_group: bool,
     register_commands: bool,
     register_cache_driver: bool,
@@ -38,6 +47,7 @@ impl TenantedServiceProvider {
         Self {
             config,
             middleware: None,
+            authorization: TenantAuthorization::Unconfigured,
             web_middleware_group: false,
             register_commands: true,
             register_cache_driver: true,
@@ -102,6 +112,44 @@ impl TenantedServiceProvider {
         self
     }
 
+    /// Authorize every resolved tenant before the request enters it (see
+    /// [`ResolveTenantMiddleware::authorize`]). Applies to whichever resolver is configured,
+    /// regardless of call order, and overrides an authorizer set on the middleware itself.
+    ///
+    /// Denied requests get `404 Not Found` and never open or create the tenant database.
+    pub fn authorize<F>(mut self, authorizer: F) -> Self
+    where
+        F: for<'a> Fn(&'a laravel::http::Request, &'a str) -> AuthorizeFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.authorization = TenantAuthorization::Authorizer(std::sync::Arc::new(authorizer));
+        self
+    }
+
+    /// Explicitly opt out of tenant authorization (see
+    /// [`ResolveTenantMiddleware::allow_unauthorized_tenants`]). Only for public per-tenant sites
+    /// or single-tenant deployments.
+    pub fn allow_unauthorized_tenants(mut self) -> Self {
+        self.authorization = TenantAuthorization::AllowAll;
+        self
+    }
+
+    pub(crate) fn with_authorization(mut self, authorization: TenantAuthorization) -> Self {
+        self.authorization = authorization;
+        self
+    }
+
+    /// The HTTP middleware as it will be registered, with any provider-level authorization applied.
+    fn effective_middleware(&self) -> Option<ResolveTenantMiddleware> {
+        let mut mw = self.middleware.clone()?;
+        if self.authorization.is_configured() {
+            mw.authorization = self.authorization.clone();
+        }
+        Some(mw)
+    }
+
     /// Disable automatic registration of the `tenant:*` Artisan commands.
     pub fn without_commands(mut self) -> Self {
         self.register_commands = false;
@@ -131,7 +179,7 @@ impl TenantedServiceProvider {
 
 impl ServiceProvider for TenantedServiceProvider {
     fn register(&self, app: &mut Registrar) {
-        if let Some(ref mw) = self.middleware {
+        if let Some(ref mw) = self.effective_middleware() {
             if self.trust_subdomain_hosts
                 && let Some(ref base) = mw.base_domain
             {
@@ -197,6 +245,20 @@ impl ServiceProvider for TenantedServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        // Fail closed when tenants come from client-controlled input but nothing authorizes them.
+        if let Some(mw) = self.effective_middleware()
+            && !mw.has_authorization()
+        {
+            if is_production_env(app.config().app.env.as_str()) {
+                return Err(TenantedError::AuthorizationNotConfigured.into());
+            }
+            tracing::warn!(
+                "laravel-tenanted: ResolveTenantMiddleware has no tenant authorizer — any client that \
+                 names a tenant can enter it. Add `authorize(...)` or `allow_unauthorized_tenants()`; \
+                 this refuses to boot when APP_ENV=production."
+            );
+        }
+
         // Eagerly resolve the singleton so `require_tenant` fail-closed mode is armed before the
         // first request, job, or console command executes.
         let mgr: Arc<TenantManager> = app.resolve::<TenantManager>().await?;

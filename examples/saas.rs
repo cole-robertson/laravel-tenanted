@@ -38,11 +38,16 @@ pub struct CreateInvoice {
 fn main() -> ExitCode {
     laravel::Application::configure()
         .with_tenancy_using(|t| {
-            t.subdomain("myapp.test").create_table("invoices", |table| {
-                table.id();
-                table.string("label").unique();
-                table.big_integer("cents");
-            });
+            t.subdomain("myapp.test")
+                // Demo only: every subdomain is an open sandbox. Real apps check membership with
+                // `.authorize(|request, tenant| Box::pin(async move { ... }))` instead — without
+                // one of the two, the app refuses to boot when APP_ENV=production.
+                .allow_unauthorized_tenants()
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label").unique();
+                    table.big_integer("cents");
+                });
         })
         .with_routing(|routing, _| {
             routing.routes(|r| {

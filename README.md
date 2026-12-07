@@ -27,15 +27,15 @@ Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) a
 ```toml
 # SQLite (default — ideal for local-first, VPS, Kamal, Fly.io, edge, or LiteBucket):
 [dependencies]
-laravel-tenanted = "0.2"
+laravel-tenanted = "0.3"
 
 # PostgreSQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.3", default-features = false, features = ["postgres"] }
 
 # MySQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.2", default-features = false, features = ["mysql"] }
+laravel-tenanted = { version = "0.3", default-features = false, features = ["mysql"] }
 ```
 
 Requires `laravel-rust` `0.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV).
@@ -65,11 +65,23 @@ fn main() -> ExitCode {
 }
 ```
 
-Need to declare a subdomain, signed-session resolver, or tenant tables in Rust? Swap `.with_tenancy()` for `.with_tenancy_using(|t| ...)`:
+> Zero-config `.with_tenancy()` boots locally, but with `APP_ENV=production` it refuses to start until you tell it who may enter which tenant — see [Tenant Authorization](#tenant-authorization-fail-closed).
+
+Need to declare a subdomain, signed-session resolver, tenant authorization, or tenant tables in Rust? Swap `.with_tenancy()` for `.with_tenancy_using(|t| ...)`:
 
 ```rust
 .with_tenancy_using(|t| {
     t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
+        .on_web_middleware() // after StartSession, so the authorizer can see the signed-in user
+        // Who may enter this tenant? Runs before the tenant DB is opened; `false` -> 404.
+        .authorize(|request, tenant| Box::pin(async move {
+            let Some(user) = request.user::<User>().await? else { return Ok(false) };
+            Membership::query()
+                .where_eq(Membership::user_id, user.id)
+                .where_eq(Membership::org_slug, tenant)
+                .exists()
+                .await
+        }))
         .create_table("invoices", |table| {
             table.id();
             table.string("label").unique();
@@ -99,7 +111,8 @@ async fn list_invoices(_tenant: Tenant) -> laravel::Result<Json<Vec<Invoice>>> {
     Ok(Json(Invoice::query().order_by(Invoice::id).get().await?))
 }
 
-// Route Model Binding is automatically tenant-scoped (404 across tenants — zero IDOR):
+// Route Model Binding is automatically tenant-scoped: an ID from another tenant's DB is a 404.
+// That only protects you once the *right* tenant is chosen — see "Tenant Authorization" below.
 async fn show_invoice(_tenant: Tenant, invoice: Invoice) -> Json<Invoice> {
     Json(invoice)
 }
@@ -119,8 +132,28 @@ cargo run -- tenant:list
 - **Env-driven defaults:** `TENANT_DATABASE_URL` (defaults to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`), `TENANT_BASE_DOMAIN` (or inferred from `APP_URL`), `TENANT_AUTO_CREATE` (`false` when `APP_ENV=production`, `true` locally), and `TENANT_MAX_OPEN` (`64`).
 - **Fail-closed DB guard:** `require_tenant()` is enabled by default so accidental queries outside a tenant scope error immediately instead of leaking data.
 - **HTTP resolution + `TrustHosts`:** registers `ResolveTenantMiddleware` (subdomain + `X-Tenant-ID` fallback with anti-spoofing, ignoring `www`/`api`/`admin`, optional so `/health` works) and auto-trusts `myapp.com` & `*.myapp.com`.
+- **Fail-closed tenant authorization:** refuses to boot with `APP_ENV=production` until you add `.authorize(...)` or explicitly opt out with `.allow_unauthorized_tenants()` (see below). Other environments log a warning instead.
 - **Tenant-isolated cache:** registers the `"tenanted"` cache store (`tenant:{id}:` prefixing, fail-closed) as the default cache store.
 - **DI + Artisan CLI:** binds `TenantManager` and registers `tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, and `tenant:delete`.
+
+---
+
+## Tenant Authorization (Fail-Closed)
+
+Every way of picking a tenant — subdomain, header, path, session — is input the client controls. Database-per-tenant isolation guarantees a request **inside** `acme` can't see `globex`'s rows, but it can't stop a signed-in outsider from simply naming `globex`. That check is `authorize`:
+
+```rust
+t.authorize(|request, tenant| Box::pin(async move {
+    let Some(user) = request.user::<User>().await? else { return Ok(false) };
+    user.is_member_of(tenant).await // your central-DB membership check
+}))
+```
+
+- Runs in `ResolveTenantMiddleware` **after** resolving and **before** entering the tenant: a denied request gets `404 Not Found` (same as a tenant that doesn't exist), never reaches your handler, and never opens — or with `auto_create(true)`, creates — the tenant database.
+- Runs on the central connection (outside any tenant scope), so central models work directly. Errors propagate unchanged.
+- **No authorizer, no boot in production.** If HTTP resolution is configured but neither `.authorize(...)` nor `.allow_unauthorized_tenants()` is set, booting fails with `TenantedError::AuthorizationNotConfigured` when `APP_ENV=production` (laravel-rust's default when `APP_ENV` is unset). Other environments boot and log a warning. A hand-registered `ResolveTenantMiddleware` without an authorizer refuses tenant requests (`500`) in production as well.
+- `.allow_unauthorized_tenants()` is the explicit opt-out for apps where naming a tenant *is* the access model: public per-tenant sites, single-tenant/on-prem deployments, or demos.
+- Queue-only / CLI-only apps (`.without_http_middleware()`) are unaffected.
 
 ---
 
@@ -186,7 +219,7 @@ Read the full guides in [`docs/`](docs/):
 
 ## Deployable Example App
 
-See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.2"`.
+See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.3"`.
 
 For a minimal single-file example right inside this crate:
 

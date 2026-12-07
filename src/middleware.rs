@@ -1,18 +1,74 @@
-//! First-class `laravel::http::Middleware` resolving a customer's tenant per HTTP request and
-//! running the entire request inside [`crate::TenantManager::run`].
+//! First-class `laravel::http::Middleware` resolving a customer's tenant per HTTP request,
+//! authorizing the request's principal for that tenant, and running the entire request inside
+//! [`crate::TenantManager::run`].
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::error::TenantedError;
-use crate::manager::resolve_manager;
+use crate::error::{TenantedError, sanitize_tenant_id};
+use crate::manager::{TenantManager, resolve_manager};
 
 /// Custom tenant resolver callback inspecting an incoming `laravel::http::Request`.
 pub type RequestTenantResolver = Arc<dyn Fn(&laravel::http::Request) -> Option<String> + Send + Sync>;
 
+/// Boxed future returned by a [`TenantAuthorizer`] (`Ok(true)` = allow, `Ok(false)` = deny).
+pub type AuthorizeFuture<'a> = Pin<Box<dyn Future<Output = laravel::Result<bool>> + Send + 'a>>;
+
+/// Async tenant authorization callback: given the incoming request and the resolved, sanitized
+/// tenant ID, decide whether the request's principal may enter that tenant.
+///
+/// Runs **after** tenant resolution and **before** the tenant database is opened (or lazily
+/// created), on the central connection (inside [`TenantManager::without_tenant`]), so membership
+/// lookups against central models work with plain `Model::query()`.
+pub type TenantAuthorizer =
+    Arc<dyn for<'a> Fn(&'a laravel::http::Request, &'a str) -> AuthorizeFuture<'a> + Send + Sync>;
+
+/// How [`ResolveTenantMiddleware`] authorizes a resolved tenant.
+#[derive(Clone, Default)]
+pub(crate) enum TenantAuthorization {
+    /// Nothing configured: refused at boot / per request in production, warned about elsewhere.
+    #[default]
+    Unconfigured,
+    /// Explicit opt-out via `allow_unauthorized_tenants()`.
+    AllowAll,
+    /// Every resolved tenant must pass this callback.
+    Authorizer(TenantAuthorizer),
+}
+
+impl TenantAuthorization {
+    pub(crate) fn is_configured(&self) -> bool {
+        !matches!(self, Self::Unconfigured)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::AllowAll => "allow_unauthorized_tenants",
+            Self::Authorizer(_) => "authorizer",
+        }
+    }
+}
+
+/// `true` for the environment names this crate treats as production (`production`, `prod`).
+/// `laravel-rust` defaults `APP_ENV` to `production` when unset.
+pub(crate) fn is_production_env(env_name: &str) -> bool {
+    matches!(env_name, "production" | "prod")
+}
+
 /// Native `laravel::http::Middleware` that resolves the active tenant from a request header,
-/// subdomain, or custom closure, validates it strictly, and executes downstream handlers inside
-/// `TenantManager::run` (so `Model::query()`, `create!(...)`, `db::table(...)`, `laravel::cache`,
-/// `laravel::queue`, and structured logs are all automatically tenant-scoped).
+/// subdomain, or custom closure, validates it strictly, authorizes the request for it, and
+/// executes downstream handlers inside `TenantManager::run` (so `Model::query()`, `create!(...)`,
+/// `db::table(...)`, `laravel::cache`, `laravel::queue`, and structured logs are all
+/// automatically tenant-scoped).
+///
+/// Every resolution source (subdomain, header, path, session) is client-controlled, so the
+/// middleware **fails closed** unless you either register an [`authorize`](Self::authorize)
+/// callback or explicitly opt out with
+/// [`allow_unauthorized_tenants`](Self::allow_unauthorized_tenants): in production
+/// (`APP_ENV=production`, laravel-rust's default) such a request is refused with
+/// [`TenantedError::AuthorizationNotConfigured`] (`500`), and `TenantedServiceProvider` refuses to
+/// boot.
 #[derive(Clone)]
 pub struct ResolveTenantMiddleware {
     pub header_name: Option<String>,
@@ -20,6 +76,7 @@ pub struct ResolveTenantMiddleware {
     pub ignored_subdomains: Vec<String>,
     pub required: bool,
     custom_resolver: Option<RequestTenantResolver>,
+    pub(crate) authorization: TenantAuthorization,
 }
 
 impl std::fmt::Debug for ResolveTenantMiddleware {
@@ -30,6 +87,7 @@ impl std::fmt::Debug for ResolveTenantMiddleware {
             .field("ignored_subdomains", &self.ignored_subdomains)
             .field("required", &self.required)
             .field("has_custom_resolver", &self.custom_resolver.is_some())
+            .field("authorization", &self.authorization.label())
             .finish()
     }
 }
@@ -42,6 +100,7 @@ impl Default for ResolveTenantMiddleware {
             ignored_subdomains: vec!["www".into()],
             required: true,
             custom_resolver: None,
+            authorization: TenantAuthorization::Unconfigured,
         }
     }
 }
@@ -87,6 +146,7 @@ impl ResolveTenantMiddleware {
             ignored_subdomains: Vec::new(),
             required: true,
             custom_resolver: Some(Arc::new(resolver)),
+            authorization: TenantAuthorization::Unconfigured,
         }
     }
 
@@ -123,6 +183,82 @@ impl ResolveTenantMiddleware {
     pub fn required(mut self) -> Self {
         self.required = true;
         self
+    }
+
+    /// Authorize every resolved tenant before the request enters it.
+    ///
+    /// `authorizer` receives the request and the sanitized tenant ID and returns `Ok(true)` to
+    /// allow or `Ok(false)` to deny. A denied request gets `404 Not Found`
+    /// ([`TenantedError::TenantNotFound`], indistinguishable from a tenant that doesn't exist),
+    /// never reaches the handler, and never opens — or with `auto_create(true)`, creates — the
+    /// tenant database. Errors propagate unchanged (return an authentication error yourself if
+    /// guests should be redirected to a login page instead of getting `404`).
+    ///
+    /// The callback runs on the central connection, outside any tenant scope. If it reads the
+    /// session-authenticated user, attach the middleware to the `web` group (after
+    /// `StartSession`) — `TenancyBuilder::on_web_middleware()` / `session(...)`.
+    ///
+    /// ```rust,ignore
+    /// ResolveTenantMiddleware::with_subdomain("myapp.com").authorize(|request, tenant| {
+    ///     Box::pin(async move {
+    ///         let Some(user) = request.user::<User>().await? else { return Ok(false) };
+    ///         Membership::exists_for(user.id, tenant).await
+    ///     })
+    /// })
+    /// ```
+    pub fn authorize<F>(mut self, authorizer: F) -> Self
+    where
+        F: for<'a> Fn(&'a laravel::http::Request, &'a str) -> AuthorizeFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.authorization = TenantAuthorization::Authorizer(Arc::new(authorizer));
+        self
+    }
+
+    /// Explicitly opt out of tenant authorization: any client that names a tenant (via subdomain,
+    /// header, path, or session) enters it.
+    ///
+    /// Only for apps where that is intended — e.g. public per-tenant sites, single-tenant /
+    /// on-prem deployments, or apps that authorize every tenant route themselves and accept the
+    /// risk of one handler forgetting. Prefer [`authorize`](Self::authorize).
+    pub fn allow_unauthorized_tenants(mut self) -> Self {
+        self.authorization = TenantAuthorization::AllowAll;
+        self
+    }
+
+    /// `true` when an authorizer or the explicit `allow_unauthorized_tenants()` opt-out is set.
+    pub fn has_authorization(&self) -> bool {
+        self.authorization.is_configured()
+    }
+
+    async fn authorize_tenant(
+        &self,
+        manager: &TenantManager,
+        request: &laravel::http::Request,
+        tenant: &str,
+    ) -> laravel::Result<()> {
+        match &self.authorization {
+            TenantAuthorization::AllowAll => Ok(()),
+            TenantAuthorization::Authorizer(authorizer) => {
+                if manager.without_tenant(authorizer(request, tenant)).await? {
+                    Ok(())
+                } else {
+                    Err(TenantedError::TenantNotFound {
+                        tenant: tenant.to_owned(),
+                    }
+                    .into())
+                }
+            }
+            TenantAuthorization::Unconfigured => {
+                if is_production_env(laravel::config().app.env.as_str()) {
+                    Err(TenantedError::AuthorizationNotConfigured.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// Pure header/host extraction helper (also convenient for unit testing).
@@ -228,8 +364,13 @@ impl laravel::http::Middleware for ResolveTenantMiddleware {
         let raw = self.resolve_request(&request)?;
         match raw {
             Some(tid) => {
+                let tenant = sanitize_tenant_id(&tid)?;
                 let manager = resolve_manager().await?;
-                manager.run(&tid, async move { Ok(next.run(request).await) }).await
+                // Authorize BEFORE `run` so a denied request never opens or creates the tenant DB.
+                self.authorize_tenant(&manager, &request, &tenant).await?;
+                manager
+                    .run(&tenant, async move { Ok(next.run(request).await) })
+                    .await
             }
             None if self.required => Err(TenantedError::MissingTenant.into()),
             None => Ok(next.run(request).await),

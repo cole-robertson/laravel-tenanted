@@ -52,6 +52,7 @@ fn build_battle_app(
             );
         })
         .with_tenancy_using(move |t| {
+            t.allow_unauthorized_tenants();
             t.database(tpl)
                 .central_connection("central")
                 .subdomain("battle.test")
@@ -723,6 +724,7 @@ async fn tenanted_storage_isolates_files_blocks_traversal_and_cleans_up_on_delet
             );
         })
         .with_tenancy_using(move |t| {
+            t.allow_unauthorized_tenants();
             t.database(tpl)
                 .cleanup_storage_disk("uploads")
                 .create_table("battle_items", |table| {
@@ -799,6 +801,7 @@ async fn session_org_switcher_routes_web_requests_to_selected_org() {
             cfg.app.key = Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
         })
         .with_tenancy_using(move |t| {
+            t.allow_unauthorized_tenants();
             t.database(tpl)
                 .session("active_org")
                 .create_table("battle_items", |table| {

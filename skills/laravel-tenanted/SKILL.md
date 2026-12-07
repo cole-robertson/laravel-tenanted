@@ -42,17 +42,20 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 3. **Never bypass fail-closed safety:**
    - `.with_tenancy()` / `.with_tenancy_using(...)` enables `require_tenant(true)` by default so queries outside a tenant scope error loudly (`NoTenant`). Keep it enabled.
    - Keep `.auto_create(false)` in production (default when `APP_ENV=production`) so bot traffic to random subdomains cannot create databases. Provision explicitly via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
-4. **Module-level migrations in `laravel-rust 0.2`:**
+4. **Always authorize tenant entry (0.3+):**
+   - Subdomains, headers, paths, and session keys are all client-controlled. Configure `t.authorize(|request, tenant| Box::pin(async move { ... }))` with a central-DB membership check; it runs before the tenant DB is opened and denies with `404`.
+   - Without it the app refuses to boot when `APP_ENV=production`. Use `.allow_unauthorized_tenants()` only for public per-tenant sites, single-tenant deployments, demos, or tests — never to silence the boot error on a SaaS app.
+5. **Module-level migrations in `laravel-rust 0.2`:**
    - Always declare central migrations at module level: `laravel::db::migrations!(fn migrations = "database/migrations");`, then pass `.with_migrations(migrations())`.
-5. **Central auth / rate-limiters + tenanted cache:**
+6. **Central auth / rate-limiters + tenanted cache:**
    - `.with_tenancy()` makes the `"tenanted"` cache store default (fail-closed outside a tenant). If your app has public routes, login throttling, or central auth sessions using the default cache, call `.allow_untenanted_cache()` (or `.keep_default_cache()`) on `TenancyBuilder`.
-6. **Session-based SaaS Org Switchers:**
+7. **Session-based SaaS Org Switchers:**
    - Use `.session("active_org")` — it automatically runs on the `web` middleware group after `StartSession`.
-   - Always authorize membership (or `user.is_super_admin`) against the central DB before calling `session.put("active_org", &org.slug)`.
-7. **Pairing with LiteBucket (Stateless Cloud / Laravel Cloud):**
+   - Always authorize membership (or `user.is_super_admin`) against the central DB before calling `session.put("active_org", &org.slug)` — and in `t.authorize(...)` on every request, since memberships can be revoked after the session was written.
+8. **Pairing with LiteBucket (Stateless Cloud / Laravel Cloud):**
    - For durable SQLite on S3 / Cloudflare R2 / Laravel Cloud Object Storage, add `laravel-litebucket = "0.2"`, call `.with_litebucket()`, and call `t.litebucket()` (or `t.litebucket_from_env()` to keep local SQLite in dev/tests) inside `.with_tenancy_using(|t| ...)`.
-8. **PostgreSQL & MySQL:**
-   - Default to SQLite (`laravel-tenanted = "0.2"`).
+9. **PostgreSQL & MySQL:**
+   - Default to SQLite (`laravel-tenanted = "0.3"`).
    - If the user requires Postgres, use `default-features = false, features = ["postgres"]` and lead with **schema-per-tenant on one database**: `postgres://user:pass@host:5432/myapp?options=-c%20search_path%3D%22tenant_{tenant}%22` (note quoted schema name so hyphenated slugs like `acme-corp` work). Use `.../tenant_{tenant}` only when logical DB-per-tenant on one server is required.
 
 ## 3. Canonical Setup Patterns
@@ -65,7 +68,14 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 
 laravel::Application::configure()
     .with_migrations(migrations())
-    .with_tenancy()
+    .with_tenancy_using(|t| {
+        t.on_web_middleware().authorize(|request, tenant| {
+            Box::pin(async move {
+                let Some(user) = request.user::<User>().await? else { return Ok(false) };
+                user.belongs_to(tenant).await
+            })
+        });
+    })
     .with_routing(|routing, _| {
         routing.web(routes::web::routes).health("/up");
     })
@@ -86,6 +96,12 @@ laravel::Application::configure()
         t.litebucket_from_env()
             .session("active_org")
             .central_connection("central")
+            .authorize(|request, org| {
+                Box::pin(async move {
+                    let Some(user) = request.user::<User>().await? else { return Ok(false) };
+                    user.belongs_to(org).await
+                })
+            })
             .auto_create(false)
             .allow_untenanted_cache()
             .create_table("projects", |table| {
@@ -104,6 +120,7 @@ laravel::Application::configure()
 ### Testing Multi-Tenant Apps
 Always isolate tests in a temporary directory using `laravel_tenanted::testing::TempTenants` (or a per-test temp URL template via `configure_with_tenant_url`) so parallel tests never share SQLite files:
 - Assert cross-tenant isolation explicitly (Tenant A cannot read/mutate Tenant B's records; Route Model Binding returns `404`).
+- Assert authorization: a signed-in user requesting a tenant they don't belong to gets `404` and the handler never runs.
 - Assert fail-closed behavior (`NoTenant` when querying a tenanted model outside a tenant scope).
 
 ## 4. Verification Checklist

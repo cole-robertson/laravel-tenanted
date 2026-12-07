@@ -1,6 +1,8 @@
 # Tenant Resolution & Routing
 
-`laravel-tenanted` supports subdomain, HTTP header, and custom closure resolution — plus first-class `Tenant` / `Option<Tenant>` controller extractors, Route Model Binding, and per-tenant validation.
+`laravel-tenanted` supports subdomain, HTTP header, and custom closure resolution — plus fail-closed tenant authorization, first-class `Tenant` / `Option<Tenant>` controller extractors, Route Model Binding, and per-tenant validation.
+
+> **Every strategy below picks the tenant from client-controlled input.** Pair it with [`authorize`](#tenant-authorization-authorize) — in production the app refuses to boot until you do (or explicitly opt out with `.allow_unauthorized_tenants()`).
 
 ---
 
@@ -81,6 +83,65 @@ laravel::Application::configure()
 
 ---
 
+## Tenant Authorization (`authorize`)
+
+Resolution answers *which* tenant a request names; authorization answers *whether this request may enter it*. Without it, any signed-in user (or anonymous client) who types another org's slug, subdomain, or header gets that org's data — every handler would have to re-check membership, and the one that forgets leaks.
+
+```rust
+laravel::Application::configure()
+    .with_auth(|auth, _| {
+        auth.session::<model::Users<User>>();
+    })
+    .with_tenancy_using(|t| {
+        t.resolve_tenant(|req| path_slug(req))
+            .on_web_middleware() // run after StartSession so `request.user()` sees the session
+            .central_connection("central")
+            .authorize(|request, tenant| {
+                Box::pin(async move {
+                    let Some(user) = request.user::<User>().await? else {
+                        return Ok(false);
+                    };
+                    OrganizationMembership::query()
+                        .where_eq(OrganizationMembership::user_id, user.id)
+                        .where_eq(OrganizationMembership::org_slug, tenant)
+                        .exists()
+                        .await
+                })
+            });
+    })
+```
+
+Semantics:
+
+| | |
+|---|---|
+| **When it runs** | In `ResolveTenantMiddleware`, after the tenant ID is resolved and sanitized, **before** `TenantManager::run` — so a denied request never opens (or with `auto_create(true)`, creates) the tenant database. |
+| **Where it runs** | Outside any tenant scope, on the central connection (`without_tenant`), so central models can be queried directly. |
+| **Arguments** | `(&Request, &str)` — the request and the sanitized tenant ID. Return `Ok(true)` to allow, `Ok(false)` to deny. |
+| **Deny** | `404 Not Found` (`TenantedError::TenantNotFound`) — indistinguishable from a tenant that does not exist. |
+| **Errors** | Propagate unchanged. To send guests to a login page instead of a `404`, return your auth error (e.g. `laravel::abort(401)`) for `None` users. |
+| **No tenant resolved** | Not called; public routes behave exactly as before. |
+| **Order** | `t.authorize(...)` applies to whichever resolver is configured, before or after the `subdomain` / `header` / `session` / `resolve_tenant` call. |
+
+Super-admin "view as any org" is just another branch in the callback (`if user.is_super_admin { return Ok(true) }`).
+
+### Fail-closed default
+
+If HTTP resolution is configured but **neither** `authorize(...)` **nor** `allow_unauthorized_tenants()` is set:
+
+- `APP_ENV=production` (also laravel-rust's default when `APP_ENV` is unset): `TenantedServiceProvider` refuses to boot with `TenantedError::AuthorizationNotConfigured`. A `ResolveTenantMiddleware` you append by hand (bypassing the provider) refuses tenant requests with `500`.
+- Any other environment: the app boots, logs a `tracing` warning, and requests enter the named tenant (the pre-0.3 behavior) so local development keeps working.
+
+### Opting out: `allow_unauthorized_tenants()`
+
+```rust
+t.subdomain("shops.example").allow_unauthorized_tenants();
+```
+
+Use it only when naming a tenant *is* the access model: public per-tenant sites (storefronts, status pages), single-tenant / on-prem deployments with one tenant, demos and test suites. On the manual API the same switches exist as `ResolveTenantMiddleware::authorize` / `::allow_unauthorized_tenants` and `TenantedServiceProvider::authorize` / `::allow_unauthorized_tenants`.
+
+---
+
 ## Mixed Public & Tenant Routes (`.optional()` vs. `.required()`)
 
 Most SaaS apps serve public routes (`/`, `/health`, `/signup`, `/webhooks/stripe`) alongside tenant routes (`/invoices`, `/settings`).
@@ -122,7 +183,9 @@ route.get("/invoices/{invoice}", |_tenant: Tenant, invoice: Invoice| async move 
 ```
 
 - Requesting `GET /invoices/2` as `acme` loads invoice #2 from `acme`'s database.
-- Requesting `GET /invoices/2` as `globex` (which has no invoice #2) returns **`404 Not Found`** — eliminating cross-tenant IDOR bugs by construction.
+- Requesting `GET /invoices/2` as `globex` (which has no invoice #2) returns **`404 Not Found`** — record IDs can't be used to reach across tenants, because each tenant's queries only ever see its own database.
+
+This rules out IDOR **between tenants once the tenant is chosen**. Whether the request may be *in* `globex` at all is the job of [`authorize`](#tenant-authorization-authorize).
 
 ---
 

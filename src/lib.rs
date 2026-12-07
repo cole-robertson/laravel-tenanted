@@ -101,7 +101,7 @@ pub use events::{
 };
 pub use extract::Tenant;
 pub use manager::{TenantManager, global_manager, set_global_manager};
-pub use middleware::{RequestTenantResolver, ResolveTenantMiddleware};
+pub use middleware::{AuthorizeFuture, RequestTenantResolver, ResolveTenantMiddleware, TenantAuthorizer};
 pub use provider::TenantedServiceProvider;
 pub use queue::TenantQueueMiddleware;
 pub use storage::TenantedStorage;

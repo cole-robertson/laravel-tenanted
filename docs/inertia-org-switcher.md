@@ -37,6 +37,23 @@ pub fn configure() -> ApplicationBuilder {
         .with_tenancy_using(|t| {
             t.session("active_org")
                 .central_connection("central")
+                // Re-check membership on EVERY request, not only when switching: the session can
+                // outlive a removed membership. Denied -> 404, before the org's DB is opened.
+                .authorize(|request, org| {
+                    Box::pin(async move {
+                        let Some(user) = request.user::<User>().await? else {
+                            return Ok(false);
+                        };
+                        if user.is_super_admin {
+                            return Ok(true);
+                        }
+                        OrganizationMembership::query()
+                            .where_eq(OrganizationMembership::user_id, user.id)
+                            .where_eq(OrganizationMembership::org_slug, org)
+                            .exists()
+                            .await
+                    })
+                })
                 .auto_create(false)
                 .allow_untenanted_cache() // lets /login rate limiting run outside a tenant scope
                 .cleanup_storage_disk("local")

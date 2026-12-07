@@ -44,6 +44,12 @@ pub enum TenantedError {
     #[status(500)]
     NotConfigured,
 
+    /// `ResolveTenantMiddleware` resolves tenants from client-controlled input but neither an
+    /// authorizer (`authorize(...)`) nor the explicit `allow_unauthorized_tenants()` opt-out is
+    /// configured. Raised at boot (and per request) in production.
+    #[status(500)]
+    AuthorizationNotConfigured,
+
     /// `TenantConfig::url_template` did not include a `{tenant}` or `%{tenant}` placeholder.
     #[status(500)]
     InvalidUrlTemplate { template: String },
@@ -94,6 +100,10 @@ impl fmt::Display for TenantedError {
             Self::NotConfigured => write!(
                 f,
                 "TenantManager is not registered — call .with_tenancy() on Application::configure() (or register TenantedServiceProvider / set_global_manager)"
+            ),
+            Self::AuthorizationNotConfigured => write!(
+                f,
+                "tenant authorization is not configured: ResolveTenantMiddleware picks the tenant from client-controlled input (subdomain, header, path, or session) but nothing checks that the request may enter it — add `t.authorize(|request, tenant| Box::pin(async move {{ ... }}))` (or `ResolveTenantMiddleware::authorize` / `TenantedServiceProvider::authorize`), or opt out explicitly with `.allow_unauthorized_tenants()` for public or single-tenant apps (refused because APP_ENV is production)"
             ),
             Self::InvalidUrlTemplate { template } => write!(
                 f,
