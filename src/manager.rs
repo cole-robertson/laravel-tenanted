@@ -17,6 +17,7 @@ use crate::error::{NO_TENANT_CONNECTION, TenantedError, sanitize_tenant_id};
 use crate::events::{
     TenantCreated, TenantDeleted, TenantEntered, TenantEvicted, TenantExited, TenantMigrated,
 };
+use crate::middleware::{TenantAuthDecision, TenantAuthPolicy};
 
 tokio::task_local! {
     /// Active tenant in the current Tokio task.
@@ -216,6 +217,7 @@ pub struct TenantManager {
     in_flight_notify: tokio::sync::Notify,
     tenant_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     cache_epochs: Arc<TenantCacheEpochs>,
+    auth_policy: TenantAuthPolicy,
 }
 
 impl TenantManager {
@@ -224,13 +226,19 @@ impl TenantManager {
     /// If `config.require_tenant` is enabled, immediately arms fail-closed mode on `db` so any
     /// query executed outside `run(...)` or `without_tenant(...)` fails closed.
     pub fn new(db: Arc<DatabaseManager>, config: TenantConfig) -> Self {
-        Self::new_with_cache_epochs(db, config, Arc::new(TenantCacheEpochs::new()))
+        Self::new_with_runtime(
+            db,
+            config,
+            Arc::new(TenantCacheEpochs::new()),
+            TenantAuthPolicy::default(),
+        )
     }
 
-    pub(crate) fn new_with_cache_epochs(
+    pub(crate) fn new_with_runtime(
         db: Arc<DatabaseManager>,
         config: TenantConfig,
         cache_epochs: Arc<TenantCacheEpochs>,
+        auth_policy: TenantAuthPolicy,
     ) -> Self {
         let landlord_connection = config
             .landlord_connection
@@ -251,12 +259,70 @@ impl TenantManager {
             in_flight_notify: tokio::sync::Notify::new(),
             tenant_locks: Mutex::new(HashMap::new()),
             cache_epochs,
+            auth_policy,
         };
 
         if mgr.config.require_tenant {
             mgr.arm_fail_closed();
         }
         mgr
+    }
+
+    /// Inspect the tenant authorization policy installed on this manager (shared by HTTP
+    /// middleware, broadcast channel auth, and [`Self::authorize_request`]).
+    pub fn auth_policy(&self) -> &TenantAuthPolicy {
+        &self.auth_policy
+    }
+
+    /// Authorize an HTTP/WebSocket/SSE `request` to access `tenant` using the application's
+    /// configured [`TenantAuthPolicy`], executing on the central/landlord connection BEFORE
+    /// opening the target tenant's database.
+    ///
+    /// - Returns `Ok(None)` when authorized to proceed.
+    /// - Returns `Ok(Some(response))` when the authorizer short-circuited with a custom response
+    ///   (e.g. a redirect to `/login`).
+    /// - Returns `Err(TenantedError::UnauthorizedTenant)` (`403`) when denied (or when a
+    ///   signed-session app receives a channel/request targeting a different tenant than the
+    ///   active session).
+    /// - Returns `Err(TenantedError::MissingTenantAuthorizer)` (`500`) when neither
+    ///   `.authorize_tenant(...)`, `.session(...)`, nor `.allow_public_tenants()` was configured.
+    /// - Returns `Err(TenantedError::InvalidTenantId)` (`400`) when `tenant` fails validation.
+    pub async fn authorize_request(
+        &self,
+        request: &laravel::http::Request,
+        tenant: &str,
+    ) -> laravel::Result<Option<laravel::http::Response>> {
+        let tid = sanitize_tenant_id(tenant)?;
+        if let Some(ref authorizer) = self.auth_policy.authorizer {
+            let decision = self
+                .without_tenant(authorizer.authorize(request, &tid))
+                .await?;
+            return match decision {
+                TenantAuthDecision::Allow => Ok(None),
+                TenantAuthDecision::Deny => {
+                    Err(TenantedError::UnauthorizedTenant { tenant: tid }.into())
+                }
+                TenantAuthDecision::Respond(response) => Ok(Some(response)),
+            };
+        }
+
+        if let Some(ref session_key) = self.auth_policy.signed_session_key {
+            let session_tid = request
+                .session()
+                .ok()
+                .and_then(|s| s.get::<String>(session_key))
+                .and_then(|raw| sanitize_tenant_id(&raw).ok());
+            if session_tid.as_deref() == Some(tid.as_str()) {
+                return Ok(None);
+            }
+            return Err(TenantedError::UnauthorizedTenant { tenant: tid }.into());
+        }
+
+        if self.auth_policy.allow_public_tenants {
+            return Ok(None);
+        }
+
+        Err(TenantedError::MissingTenantAuthorizer { tenant: tid }.into())
     }
 
     pub(crate) fn cache_epochs(&self) -> Arc<TenantCacheEpochs> {

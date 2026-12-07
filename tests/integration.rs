@@ -228,7 +228,8 @@ async fn http_middleware_subdomain_header_typed_errors_and_auto_create_false() {
                 .with_middleware(
                     ResolveTenantMiddleware::with_subdomain("rebulk.app")
                         .with_header_fallback("x-tenant-id")
-                        .ignore_subdomains(["www", "api"]),
+                        .ignore_subdomains(["www", "api"])
+                        .allow_public_tenants(),
                 ),
             );
         })
@@ -590,7 +591,8 @@ async fn optional_custom_resolver_transactions_and_tenancy_cache_wrapper() {
                         .require_tenant()
                         .migration("CREATE TABLE invoices (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, cents INTEGER NOT NULL)"),
                 )
-                .resolve_tenant(|req| req.header("x-custom-workspace").map(|s| s.to_owned())),
+                .resolve_tenant(|req| req.header("x-custom-workspace").map(|s| s.to_owned()))
+                .allow_public_tenants(),
             );
         })
         .with_routing(|routing, _| {
@@ -716,7 +718,8 @@ async fn route_model_binding_unique_validation_and_tenant_delete_command() {
         .with_providers(|p| {
             p.add(
                 TenantedServiceProvider::new(invoice_config(&temp).require_tenant())
-                    .resolve_from_header("x-tenant-id"),
+                    .resolve_from_header("x-tenant-id")
+                    .allow_public_tenants(),
             );
         })
         .with_events(move |events, _| {
@@ -827,6 +830,7 @@ async fn automagic_with_tenancy_using_wires_db_cache_middleware_migrations_and_c
         .with_tenancy_using(|t| {
             t.database(tpl)
                 .subdomain("saas.test")
+                .allow_public_tenants()
                 .create_table("invoices", |table| {
                     table.id();
                     table.string("label").unique();

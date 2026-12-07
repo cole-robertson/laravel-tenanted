@@ -43,11 +43,15 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 | `subdomain_only` | `t.subdomain_only()` | Disables any HTTP header fallback so only subdomains resolve tenants (already the default on `t.subdomain(...)`). |
 | `with_header_fallback` | `t.with_header_fallback("x-tenant-id")` | Explicitly opts in to an HTTP header fallback when subdomain resolution does not match (e.g. local dev or trusted API gateway). |
 | `header` | `t.header("x-tenant-id")` | Resolves tenants from a custom HTTP header. |
-| `session` | `t.session("active_org")` | Resolves tenants from a Laravel session key (ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. |
-| `resolve_tenant` | `t.resolve_tenant(\|req\| Box::pin(async move { ... }))` | Custom async tenant resolver closure (e.g. custom customer domains, JWT claims, API keys). |
+| `session` | `t.session("active_org")` | Resolves tenants from a signed Laravel session key (trusted by default; ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. You can still stack `.authorize_tenant(...)` for live revocation checks. |
+| `resolve_tenant` | `t.resolve_tenant(\|req\| ...)` | Custom tenant resolver closure (e.g. path prefix `/t/{tenant}/...`, headers, or host map). Untrusted by default — pair with `.authorize_tenant(...)` or `.allow_public_tenants()`. |
+| `authorize_tenant` | `t.authorize_tenant(async \|req: &Request, tenant: &str\| { ... })` | Middleware-level tenant authorizer running on the central/landlord DB AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's DB. Accepts inline async closures, named `async fn`s, or `TenantAuthorizer` structs returning `bool`, `()`, `Option<Response>`, or `TenantAuthDecision`. Also reused automatically by `TenantedChannelsExt` (`POST /broadcasting/auth`) and `laravel_tenanted::authorize_request`. |
+| `allow_public_tenants` | `t.allow_public_tenants()` | Explicitly opts in to allowing untrusted HTTP tenant resolution without `.authorize_tenant(...)` (for public multi-tenant storefronts, docs, or demos). Without either, untrusted HTTP resolvers fail closed with `500 MissingTenantAuthorizer`. |
 | `ignore_subdomains` | `t.ignore_subdomains(["www", "api", "admin", "status"])` | Subdomains treated as central/untenanted (defaults to `["www", "api", "admin"]`). |
 | `require_http_tenant` | `t.require_http_tenant()` | Rejects every HTTP request without a resolved tenant (`400` / `404`), instead of leaving public routes untenanted. |
-| `on_web_middleware` | `t.on_web_middleware()` | Attaches tenant middleware to the `web` group (after sessions/cookies) instead of global middleware. |
+| `on_web_middleware` | `t.on_web_middleware()` | Attaches tenant middleware to the `web` group (after sessions/cookies). Note: leaves `/api/...` routes unscoped — use `.on_web_and_api_middleware()` when your app serves both web and API routes. |
+| `on_api_middleware` | `t.on_api_middleware()` | Attaches tenant middleware to the `api` middleware group. |
+| `on_web_and_api_middleware` | `t.on_web_and_api_middleware()` | Attaches `ResolveTenantMiddleware` (with the same `authorize_tenant` hook) to BOTH the `web` and `api` middleware groups in one call. |
 | `middleware` | `t.middleware(custom_mw)` | Replaces the auto-configured `ResolveTenantMiddleware` with a hand-built instance. |
 | `without_http_middleware` | `t.without_http_middleware()` | Disables automatic HTTP middleware registration (e.g. pure worker/CLI binaries or route-group-only middleware). |
 | `without_auto_trust_hosts` | `t.without_auto_trust_hosts()` | Opts out of automatic `TrustHosts` registration when managing `TrustHosts` yourself. |

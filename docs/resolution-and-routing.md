@@ -1,6 +1,119 @@
-# Tenant Resolution & Routing
+# Tenant Resolution, Authorization & Routing
 
-`laravel-tenanted` supports subdomain, HTTP header, and custom closure resolution — plus first-class `Tenant` / `Option<Tenant>` controller extractors, Route Model Binding, and per-tenant validation.
+`laravel-tenanted` supports subdomain, HTTP header, signed-session, and custom closure resolution — with **fail-closed middleware-level tenant authorization**, automatic Web + API middleware group coverage, tenant-scoped WebSocket/broadcast channels, first-class `Tenant` / `Option<Tenant>` controller extractors, Route Model Binding, and per-tenant validation.
+
+---
+
+## Fail-Closed Middleware-Level Tenant Authorization
+
+When a tenant slug comes from untrusted client-controlled HTTP input (`subdomain`, `header`, `resolve_tenant`, or `from_env`), `ResolveTenantMiddleware` **fails closed in all environments** with `500 TenantedError::MissingTenantAuthorizer` BEFORE opening the tenant database unless you configure one of:
+
+1. **`.authorize_tenant(...)`** — runs AFTER `sanitize_tenant_id` and BEFORE `TenantManager::run`, executing on the **central/landlord connection** (`without_tenant`) so central auth/membership/token queries work cleanly even with `require_tenant(true)` armed. Unauthorized callers are rejected BEFORE the victim tenant's SQLite/LiteBucket database pool is ever opened or hydrated — even if a route handler forgets to add its own auth check!
+2. **`.session("active_org")`** — resolves from a server-signed / encrypted Laravel session cookie (`TenantResolverTrust::SignedSession`), and still lets you stack `.authorize_tenant(...)` for live membership/revocation checks on every request.
+3. **`.allow_public_tenants()`** — explicit opt-in for intentionally public multi-tenant apps (marketing storefronts, public docs, demos).
+
+### Flexible `TenantAuthOutcome` Return Types
+
+`.authorize_tenant(...)` accepts inline Rust 2024 async closures (`async |req: &Request, tenant: &str| { ... }`), named `async fn` functions, or custom `TenantAuthorizer` trait implementations. Return any `laravel::Result<O>` where `O: TenantAuthOutcome`:
+
+- `bool` — `Ok(true)` allows; `Ok(false)` rejects with `403 TenantedError::UnauthorizedTenant`
+- `()` — `Ok(())` allows; pair with `laravel::abort_unless(allowed, 403)?;` or `Err(...)` to reject
+- `Option<laravel::http::Response>` — `Ok(None)` allows; `Ok(Some(Redirect::to("/login").into_response()))` short-circuits immediately (`302`) without opening the tenant DB
+- `TenantAuthDecision` — explicit `Allow` / `Deny` / `Respond(response)`
+
+```rust
+use laravel::http::{IntoResponse, Redirect, Request};
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.subdomain("myapp.com")
+            .central_connection("central")
+            .authorize_tenant(async |req: &Request, tenant: &str| {
+                // Runs on the central DB, outside any tenant scope!
+                let Some(user_id) = req.bearer_token()
+                    .or_else(|| req.header("x-user"))
+                else {
+                    return Ok(Some(Redirect::to("/login").into_response()));
+                };
+                let is_member = Membership::query()
+                    .filter(Membership::user_id.eq(user_id))
+                    .filter(Membership::tenant_slug.eq(tenant))
+                    .exists()
+                    .await?;
+                if !is_member {
+                    return Err(laravel_tenanted::TenantedError::UnauthorizedTenant {
+                        tenant: tenant.to_owned(),
+                    }.into());
+                }
+                Ok(None)
+            })
+            .on_web_and_api_middleware();
+    })
+```
+
+---
+
+## Web & API Middleware Coverage
+
+If your application serves both Inertia/session web routes (`routing.web(...)`) AND Bearer-token API routes (`routing.api(...)`), call **`.on_web_and_api_middleware()`** (instead of `.on_web_middleware()`, which only covers the `web` group and leaves `/api/...` routes unscoped):
+
+```rust
+t.resolve_tenant(extract_tenant_from_path)
+    .authorize_tenant(authorize_session_or_bearer)
+    .on_web_and_api_middleware();
+```
+
+Use `.on_api_middleware()` for API-only apps, or omit both to attach globally.
+
+---
+
+## Fail-Closed Broadcasting & WebSocket Channels (`laravel_tenanted::broadcast`)
+
+Realtime channels and pubsub topics are another critical cross-tenant boundary (`live-volume.1` in Tenant A must never collide with Tenant B, and an authenticated user in Tenant A must never be able to authorize `POST /broadcasting/auth` for Tenant B's channel).
+
+```rust
+use laravel::broadcast::Member;
+use laravel::routing::Params;
+use laravel_tenanted::{Tenant, TenantedChannelsExt, broadcast};
+
+// 1. Publishing — automatically prefixes `tenant.<active_tenant>.` and fails closed outside a tenant!
+let channel = broadcast::private("live-volume.1")?; // -> `private-tenant.acme.live-volume.1`
+let topic   = broadcast::topic("live-volume.1")?;   // -> `tenant.acme.live-volume.1` (for SSE/pubsub)
+// Or for background/edge-ingest workers that know the tenant explicitly:
+let explicit = broadcast::private_for("acme", "live-volume.1")?;
+
+// 2. Authorizing `POST /broadcasting/auth` — runs your `.authorize_tenant(...)` hook (or signed
+//    session check) BEFORE opening the target tenant's DB, then runs your handler INSIDE that
+//    tenant's DB scope!
+routing.channels(|channel| {
+    channel.tenanted_private("live-volume.{site_id}", |tenant: Tenant, Params(p): Params<SiteParams>| async move {
+        let exists = Site::query().filter(Site::id.eq(p.site_id)).exists().await?;
+        Ok(exists)
+    });
+});
+```
+
+For custom SSE or WebSocket endpoints outside `Channels`, call `laravel_tenanted::authorize_request(&req, &tenant).await?` to run the exact same configured tenant authorization policy before subscribing.
+
+---
+
+## Cross-Tenant Isolation Test Harness (`TenantIsolationAudit`)
+
+Verify in a few lines that no route leaks across tenants and no API route was accidentally left without `ResolveTenantMiddleware`:
+
+```rust
+use laravel_tenanted::testing::TenantIsolationAudit;
+
+let report = TenantIsolationAudit::new(&app)
+    .discover_param_routes("tenant", "victim-org")
+    .configure_request(|req| req.token(&attacker_token).header("accept", "application/json"))
+    .run()
+    .await;
+
+report.assert_middleware_attached();
+report.assert_all_rejected(); // fails if any route did not return 401/403
+```
 
 ---
 
@@ -155,7 +268,10 @@ pub struct CreateInvoice {
 |---|---|---|
 | `TenantedError::MissingTenant` | `400 Bad Request` | Required middleware or `Tenant` extractor ran with no tenant |
 | `TenantedError::InvalidTenantId` | `400 Bad Request` | Tenant ID failed `sanitize_tenant_id` (e.g. `../evil`) |
+| `TenantedError::UnauthorizedTenant` | `403 Forbidden` | `.authorize_tenant(...)` returned `false` / `Deny`, or a signed-session broadcast subscription targeted another tenant |
 | `TenantedError::TenantNotFound` | `404 Not Found` | Unknown tenant when `auto_create(false)` (or `delete` on missing tenant) |
 | `TenantedError::TenantAlreadyExists` | `409 Conflict` | `create("acme")` / `tenant:create acme` called for an existing tenant |
-| `TenantedError::NoTenant` | `500 Internal Server Error` | Code requiring a tenant (cache, job middleware, `require()`) ran outside a tenant scope |
+| `TenantedError::TenantBusy` | `409 Conflict` | `delete` or `evict` attempted while requests are still in-flight |
+| `TenantedError::MissingTenantAuthorizer` | `500 Internal Server Error` | Untrusted HTTP resolver or `tenanted_*` channel ran without `.authorize_tenant(...)` or `.allow_public_tenants()` |
+| `TenantedError::NoTenant` | `500 Internal Server Error` | Code requiring a tenant (cache, storage, broadcast, job middleware, `require()`) ran outside a tenant scope |
 | `TenantedError::MigrationFailed` | `500 Internal Server Error` | A tenant migration returned an error |

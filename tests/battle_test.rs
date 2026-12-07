@@ -55,6 +55,7 @@ fn build_battle_app(
             t.database(tpl)
                 .central_connection("central")
                 .subdomain("battle.test")
+                .allow_public_tenants()
                 .auto_create(auto_create)
                 .max_open_tenants(max_open)
                 .max_connections_per_tenant(4)

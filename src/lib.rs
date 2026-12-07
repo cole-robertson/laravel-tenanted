@@ -66,6 +66,7 @@
 //! }
 //! ```
 
+pub mod broadcast;
 pub mod builder;
 pub mod cache;
 pub mod commands;
@@ -85,6 +86,7 @@ use std::sync::Arc;
 
 use laravel::db::{AnyConnection, Builder};
 
+pub use broadcast::TenantedChannelsExt;
 pub use builder::{TenancyBuilder, WithTenancy};
 pub use cache::{TenantedCache, TenantedCacheSettings, TenantedCacheStore};
 pub use commands::{
@@ -101,7 +103,11 @@ pub use events::{
 };
 pub use extract::Tenant;
 pub use manager::{TenantManager, global_manager, set_global_manager};
-pub use middleware::{RequestTenantResolver, ResolveTenantMiddleware};
+pub use middleware::{
+    IntoTenantAuthorizer, RequestTenantResolver, ResolveTenantMiddleware, TenantAuthDecision,
+    TenantAuthFuture, TenantAuthOutcome, TenantAuthPolicy, TenantAuthorizer, TenantAuthorizerFn,
+    TenantResolverTrust,
+};
 pub use provider::TenantedServiceProvider;
 pub use queue::TenantQueueMiddleware;
 pub use storage::TenantedStorage;
@@ -110,6 +116,24 @@ pub use storage::TenantedStorage;
 /// fallback global manager).
 pub async fn manager() -> laravel::Result<Arc<TenantManager>> {
     Ok(manager::resolve_manager().await?)
+}
+
+/// Authorize an HTTP, WebSocket, or SSE `request` to access `tenant` using the application's
+/// configured tenant authorization policy (`.authorize_tenant(...)`, `.session(...)`, or
+/// `.allow_public_tenants()`), executing on the central/landlord connection BEFORE opening the
+/// target tenant's database.
+///
+/// - Returns `Ok(None)` when authorized.
+/// - Returns `Ok(Some(response))` when the authorizer short-circuited with a custom response.
+/// - Returns `Err(TenantedError::UnauthorizedTenant)` (`403`) when denied.
+/// - Returns `Err(TenantedError::MissingTenantAuthorizer)` (`500`) when no authorizer, signed
+///   session, or `allow_public_tenants()` was configured (fail-closed).
+pub async fn authorize_request(
+    request: &laravel::http::Request,
+    tenant: &str,
+) -> laravel::Result<Option<laravel::http::Response>> {
+    let mgr = manager::resolve_manager().await?;
+    mgr.authorize_request(request, tenant).await
 }
 
 /// Return the validated tenant ID active in the current scope (or `None` when outside a tenant
