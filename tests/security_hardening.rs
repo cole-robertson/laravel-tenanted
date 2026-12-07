@@ -37,7 +37,7 @@ use laravel::time::{Dates, ToSpan};
 use laravel_tenanted::testing::{TempTenants, TenantIsolationAudit};
 use laravel_tenanted::{
     RESERVED_TENANT_IDS, Tenant, TenantConfig, TenantQueueMiddleware, TenantedChannelsExt,
-    TenantedError, WithTenancy, sanitize_tenant_id, switch_tenant_session,
+    TenantedError, TenantedServiceProvider, WithTenancy, sanitize_tenant_id, switch_tenant_session,
 };
 
 const APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -243,6 +243,7 @@ async fn broadcast_presence_prefixes_member_id_private_cache_and_public_channel_
     // 1. Presence auth rewrites `user_id` -> `"acme:42"` and re-signs cleanly!
     let res = app
         .post("/broadcasting/auth")
+        .header("x-tenant-id", "acme")
         .header("x-user", "alice")
         .header("accept", "application/json")
         .json(serde_json::json!({
@@ -266,6 +267,7 @@ async fn broadcast_presence_prefixes_member_id_private_cache_and_public_channel_
 
     // 2. `private-cache-tenant.acme.dashboard.main` succeeds for Alice, 403 for Globex!
     app.post("/broadcasting/auth")
+        .header("x-tenant-id", "acme")
         .header("x-user", "alice")
         .header("accept", "application/json")
         .json(serde_json::json!({
@@ -276,6 +278,7 @@ async fn broadcast_presence_prefixes_member_id_private_cache_and_public_channel_
         .assert_ok();
 
     app.post("/broadcasting/auth")
+        .header("x-tenant-id", "acme")
         .header("x-user", "alice")
         .header("accept", "application/json")
         .json(serde_json::json!({
@@ -603,11 +606,13 @@ async fn external_database_cache_persists_epochs_across_restarts_and_pins_centra
     } else {
         panic!("expected database queue connection");
     }
-    if let Some(StoreConfig::Database(db_c)) = app1.config().cache.stores.get("__tenanted_backing") {
+    if let Some(StoreConfig::Database(db_c)) =
+        app1.config().cache.stores.get("__tenanted_backing_db_cache")
+    {
         assert_eq!(db_c.connection.as_deref(), Some("central"));
         assert_eq!(db_c.lock_connection.as_deref(), Some("central"));
     } else {
-        panic!("expected __tenanted_backing to wrap Database cache store");
+        panic!("expected __tenanted_backing_db_cache to wrap Database cache store");
     }
 
     // Create SQLite `cache` and `cache_locks` tables on central DB.
@@ -630,14 +635,22 @@ async fn external_database_cache_persists_epochs_across_restarts_and_pins_centra
             })
             .await?;
 
-        // 2. Non-tenanted `central` store & framework keys (`rate_limit:*`) work outside tenant scope,
-        //    while regular app keys still fail closed with NoTenant!
+        // 2. Non-tenanted `central` store & real `laravel::rate_limit` work outside tenant scope,
+        //    while regular app keys (and spoofed `rate_limit:app_secret`) still fail closed with NoTenant!
         assert!(laravel::cache::put("app_secret", "nope", 60.seconds()).await.is_err());
-        laravel::cache::put("rate_limit:login:1.2.3.4", "1", 60.seconds()).await?;
-        assert_eq!(
-            laravel::cache::get::<String>("rate_limit:login:1.2.3.4").await?,
-            Some("1".to_string())
+        assert!(
+            laravel::cache::put("rate_limit:login:1.2.3.4", "1", 60.seconds())
+                .await
+                .is_err(),
+            "arbitrary rate_limit:* strings must NOT bypass NoTenant"
         );
+        let quota = laravel::rate_limit::attempt(
+            "login:1.2.3.4",
+            laravel::rate_limit::Limit::per_minute(5),
+        )
+        .await?
+        .expect("real rate_limit works outside tenant scope");
+        assert_eq!(quota.remaining(), 4);
         laravel::cache::store("central")?.put("global_flag", "on", 60.seconds()).await?;
         assert_eq!(
             laravel::cache::store("central")?.get::<String>("global_flag").await?,
@@ -1140,4 +1153,594 @@ async fn isolation_audit_catches_reverb_untenanted_channels_and_ungrouped_routes
 
     // Unused HashMap import guard check (used via Params above if needed).
     let _: HashMap<String, String> = HashMap::new();
+}
+
+// ============================================================================
+// 5. Audit Hardening Regressions (Durable Epochs, Fail-Closed Broadcast Gate,
+//    All-Stores Cache Wrapping, Direct-Provider Reverb Check, Tight Internal Keys,
+//    TrustProxies Warning & Error Hint Polish)
+// ============================================================================
+
+#[tokio::test]
+async fn durable_cache_epochs_survive_redis_lru_eviction_and_fix_repo_lock_epoch_symmetry() {
+    let temp = TempTenants::new();
+    let central_url = central_db_url(&temp);
+    let tpl = temp.config().url_template;
+
+    let build_app = |central_url: String, tpl: String| {
+        laravel::Application::configure()
+            .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+            .with_config(move |cfg, _| {
+                cfg.database.default = "central".into();
+                cfg.database
+                    .connections
+                    .insert("central".into(), ConnectionConfig::new(central_url.clone()));
+                cfg.cache.stores.insert(
+                    "shared_backing".into(),
+                    StoreConfig::Database(CacheDatabaseStore::new()),
+                );
+                cfg.cache.default = "shared_backing".into();
+            })
+            .with_tenancy_using(move |t| {
+                t.database(tpl)
+                    .auto_create(true)
+                    .central_connection("central")
+                    .without_http_middleware();
+            })
+            .create()
+    };
+
+    let app1 = build_app(central_url.clone(), tpl.clone());
+    app1.boot().await.unwrap();
+
+    app1.scope(async || -> laravel::Result<()> {
+        let central = laravel::db::connection("central")?;
+        central
+            .schema()
+            .create("cache", |table| {
+                table.string("key").primary();
+                table.text("value");
+                table.big_integer("expiration");
+            })
+            .await?;
+        central
+            .schema()
+            .create("cache_locks", |table| {
+                table.string("key").primary();
+                table.string("owner");
+                table.big_integer("expiration");
+            })
+            .await?;
+
+        // 1. Write tenant secret in `acme` (v0) and also exercise repo-wrapped `TenantedCache` on `central`.
+        laravel_tenanted::using_tenant("acme", async {
+            laravel::cache::put("secret", "acme-v0-secret", 300.seconds()).await?;
+            laravel_tenanted::cache_store("central")?
+                .put("repo_key", "acme-repo-v0", 300.seconds())
+                .await?;
+            Ok(())
+        })
+        .await?;
+
+        // 2. Delete `acme` — persists bumped key_epoch + lock_epoch durably in `_tenanted_cache_epochs`
+        //    AND bumps BOTH key & lock epochs on repo-wrapped stores!
+        laravel_tenanted::delete("acme").await?;
+
+        // Verify `_tenanted_cache_epochs` in central DB durably recorded key_epoch >= 1 & lock_epoch >= 1.
+        let durable_row = central
+            .query("SELECT key_epoch, lock_epoch FROM _tenanted_cache_epochs WHERE scope = ?")
+            .bind("acme")
+            .select_one_as::<(i64, i64)>()
+            .await?
+            .expect("_tenanted_cache_epochs row must exist for acme");
+        assert!(durable_row.0 >= 1, "expected durable key_epoch >= 1, got {}", durable_row.0);
+        assert!(durable_row.1 >= 1, "expected durable lock_epoch >= 1, got {}", durable_row.1);
+
+        // Verify repo-wrapped store ALSO bumped lock_epoch (fixing asymmetry in `evict_all`).
+        let central_repo = laravel::cache::store("central")?;
+        let repo_lock_epoch = central_repo
+            .get::<u64>("__tenanted_epoch:l:acme")
+            .await?;
+        assert!(
+            repo_lock_epoch.unwrap_or(0) >= 1,
+            "expected repo lock epoch >= 1 after evict_all, got {repo_lock_epoch:?}"
+        );
+
+        // 3. Simulate Redis `allkeys-lru` eviction wiping `__tenanted_epoch:*` from the cache
+        //    backing store while a stale `tenant:acme:k:v0:secret` entry STILL sits in the cache!
+        central
+            .query("DELETE FROM cache WHERE key LIKE '%__tenanted_epoch%'")
+            .delete()
+            .await?;
+        let backing_repo = laravel::cache::store("__tenanted_backing_shared_backing")?;
+        let prefix = laravel::config().cache.prefix.clone();
+        let stale_key = format!("tenant:acme:k:v0:{prefix}secret");
+        backing_repo
+            .put(&stale_key, "stale-v0-secret", 300.seconds())
+            .await?;
+        assert_eq!(
+            backing_repo.get::<String>("__tenanted_epoch:k:acme").await?,
+            None,
+            "simulated LRU eviction must wipe backing epoch key"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 4. Boot a brand-new cold node (`app2`) pointing at the SAME central DB + backing cache store,
+    //    recreate `acme`, and assert the stale `v0` key is NEVER resurrected!
+    let app2 = build_app(central_url.clone(), tpl.clone());
+    app2.boot().await.unwrap();
+    app2.scope(async || -> laravel::Result<()> {
+        laravel_tenanted::create("acme").await?;
+        laravel_tenanted::using_tenant("acme", async {
+            assert_eq!(
+                laravel::cache::get::<String>("secret").await?,
+                None,
+                "stale v0 key MUST NOT resurrect even after Redis LRU eviction wiped __tenanted_epoch:*"
+            );
+            laravel::cache::put("secret", "acme-v1-fresh", 300.seconds()).await?;
+            assert_eq!(
+                laravel::cache::get::<String>("secret").await?,
+                Some("acme-v1-fresh".to_string())
+            );
+
+            // 5. Verify `flush()` ALSO persists durably and survives simulated LRU eviction + cold node!
+            laravel::cache::flush().await?;
+            Ok(())
+        })
+        .await?;
+
+        let central = laravel::db::connection("central")?;
+        central
+            .query("DELETE FROM cache WHERE key LIKE '%__tenanted_epoch%'")
+            .delete()
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let app3 = build_app(central_url, tpl);
+    app3.boot().await.unwrap();
+    app3.scope(async || -> laravel::Result<()> {
+        laravel_tenanted::using_tenant("acme", async {
+            assert_eq!(
+                laravel::cache::get::<String>("secret").await?,
+                None,
+                "flush() MUST NOT be undone by LRU eviction + restart"
+            );
+            Ok(())
+        })
+        .await
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn broadcast_auth_fails_closed_for_unscoped_and_cross_tenant_channels_with_allowlist() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_config(|cfg, _| {
+            cfg.app.key = Some(APP_KEY.into());
+            cfg.broadcasting
+                .add_connection("reverb", Reverb::new("app-1", "test-key", "test-secret"));
+            cfg.broadcasting.default = "reverb".into();
+        })
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .auto_create(true)
+                .subdomain("saas.test")
+                .authorize_tenant(async |req: &Request, tenant: &str| {
+                    Ok(req.header("x-user") == Some("alice") && tenant == "acme")
+                })
+                .allow_unscoped_broadcast_channel("private-system.announcements")
+                .allow_unscoped_broadcast_channel("private-global.{topic}");
+        })
+        .with_routing(|routing, _| {
+            routing.channels(|ch| {
+                // Deliberately naive unscoped channels returning `true`!
+                ch.private("orders.{order}", || async { true });
+                ch.private("system.announcements", || async { true });
+                ch.private("global.{topic}", || async { true });
+                // Naive tenant-prefixed channel WITHOUT `tenanted_private`!
+                ch.private("tenant.{t}.orders.{order}", || async { true });
+                // Proper tenanted channel:
+                ch.tenanted_private("docs.{doc}", || async { true });
+            });
+        })
+        .create();
+
+    // 1. Naive unscoped `private-orders.1` (JSON) -> 403 Forbidden even for authorized tenant user!
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-orders.1",
+        }))
+        .await
+        .assert_status(403);
+
+    // 2. Naive unscoped `private-orders.1` (`application/x-www-form-urlencoded`) -> 403 Forbidden!
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("socket_id=100.200&channel_name=private-orders.1")
+        .await
+        .assert_status(403);
+
+    // 3. Cross-tenant `private-tenant.victim.orders.1` (even though naive handler returns `true`!) -> 403!
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-tenant.victim.orders.1",
+        }))
+        .await
+        .assert_status(403);
+
+    // 4. Valid active-tenant `private-tenant.acme.orders.1` (JSON AND form-urlencoded) -> 200 OK!
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-tenant.acme.orders.1",
+        }))
+        .await
+        .assert_ok();
+
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("socket_id=100.200&channel_name=private-tenant.acme.docs.42")
+        .await
+        .assert_ok();
+
+    // 5. Explicit allowlisted unscoped channels -> 200 OK (with OR without active tenant)!
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-system.announcements",
+        }))
+        .await
+        .assert_ok();
+
+    app.post("http://saas.test/broadcasting/auth")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-system.announcements",
+        }))
+        .await
+        .assert_ok();
+
+    app.post("http://saas.test/broadcasting/auth")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-global.status",
+        }))
+        .await
+        .assert_ok();
+
+    // 6. No active tenant on apex host for non-allowlisted channel -> 403 Forbidden!
+    app.post("http://saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-tenant.acme.orders.1",
+        }))
+        .await
+        .assert_status(403);
+
+    // 7. Oversized (>164 bytes) or invalid charset channel name -> 403 Forbidden!
+    let huge_channel = format!("private-tenant.acme.{}", "a".repeat(160));
+    assert!(huge_channel.len() > 164);
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": huge_channel,
+        }))
+        .await
+        .assert_status(403);
+
+    app.post("http://acme.saas.test/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-tenant.acme.bad*chan",
+        }))
+        .await
+        .assert_status(403);
+}
+
+#[tokio::test]
+async fn all_preexisting_named_cache_stores_are_wrapped_and_isolated() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_config(|cfg, _| {
+            cfg.cache.stores.insert("secondary".into(), StoreConfig::Memory);
+        })
+        .with_tenancy_using(move |t| {
+            t.database(tpl).auto_create(true).without_http_middleware();
+        })
+        .create();
+    app.boot().await.unwrap();
+
+    app.scope(async || -> laravel::Result<()> {
+        // 1. Named store `"memory"` and `"secondary"` are tenant-isolated!
+        laravel_tenanted::using_tenant("acme", async {
+            laravel::cache::store("memory")?
+                .put("k", "from-acme", 60.seconds())
+                .await?;
+            laravel::cache::store("secondary")?
+                .put("sec", "acme-sec", 60.seconds())
+                .await?;
+            // `laravel_tenanted::cache_store("memory")` MUST NOT double-prefix!
+            assert_eq!(
+                laravel_tenanted::cache_store("memory")?
+                    .get::<String>("k")
+                    .await?,
+                Some("from-acme".to_string())
+            );
+            Ok(())
+        })
+        .await?;
+
+        laravel_tenanted::using_tenant("globex", async {
+            assert_eq!(
+                laravel::cache::store("memory")?.get::<String>("k").await?,
+                None,
+                "named store `memory` must isolate tenant keys"
+            );
+            assert_eq!(
+                laravel::cache::store("secondary")?.get::<String>("sec").await?,
+                None,
+                "named store `secondary` must isolate tenant keys"
+            );
+            Ok(())
+        })
+        .await?;
+
+        // 2. Calling named store `"memory"` outside a tenant scope fails closed with `NoTenant`!
+        let err = laravel::cache::store("memory")?
+            .get::<String>("k")
+            .await
+            .unwrap_err();
+        assert!(
+            TenantedError::is_no_tenant(&err),
+            "expected NoTenant outside tenant scope on `memory` store, got: {err}"
+        );
+
+        // 3. Explicit `"central"` store remains unwrapped and works outside tenant scope!
+        laravel::cache::store("central")?
+            .put("global_setting", "enabled", 60.seconds())
+            .await?;
+        assert_eq!(
+            laravel::cache::store("central")?
+                .get::<String>("global_setting")
+                .await?,
+            Some("enabled".to_string())
+        );
+
+        // 4. `TenantManager::delete("acme")` invalidates keys written on wrapped named stores too!
+        laravel_tenanted::delete("acme").await?;
+        laravel_tenanted::using_tenant("acme", async {
+            assert_eq!(
+                laravel::cache::store("memory")?.get::<String>("k").await?,
+                None
+            );
+            assert_eq!(
+                laravel::cache::store("secondary")?.get::<String>("sec").await?,
+                None
+            );
+            Ok(())
+        })
+        .await?;
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn direct_provider_boot_refuses_reverb_client_events_members_unless_opted_in() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+
+    // 1. Direct `TenantedServiceProvider::new(...)` where `.with_config` reverts `client_events`
+    //    back to `ClientEvents::Members` after `provider::config()` in production/staging -> REFUSED!
+    for env_name in ["production", "staging"] {
+        let cfg = TenantConfig::new(tpl.clone());
+        let provider = TenantedServiceProvider::new(cfg)
+            .with_subdomain("saas.example.com")
+            .allow_public_tenants();
+
+        let app = laravel::Application::configure()
+            .replace_env(Env::from_iter([
+                ("APP_ENV", env_name),
+                ("APP_URL", "https://saas.example.com"),
+                ("REVERB_APP_ID", "app-direct"),
+                ("REVERB_APP_KEY", "k"),
+                ("REVERB_APP_SECRET", "s"),
+            ]))
+            .with_providers(move |p| {
+                p.add(provider);
+            })
+            .with_config(|c, _| {
+                c.reverb.apps[0].client_events = ClientEvents::Members;
+                c.reverb.apps[0].allowed_origins = vec!["saas.example.com".into()];
+            })
+            .create();
+
+        let err = app
+            .boot()
+            .await
+            .expect_err("direct provider must refuse ClientEvents::Members in prod/staging without opt-in");
+        assert!(
+            format!("{err:#}").contains("ClientEvents::Members"),
+            "expected UnsafeReverbConfig mentioning ClientEvents::Members for {env_name}, got: {err:#}"
+        );
+    }
+
+    // 2. With explicit `.allow_reverb_client_events(ClientEvents::Members)` -> boots cleanly!
+    let cfg_ok = TenantConfig::new(tpl.clone());
+    let provider_ok = TenantedServiceProvider::new(cfg_ok)
+        .with_subdomain("saas.example.com")
+        .allow_public_tenants()
+        .allow_reverb_client_events(ClientEvents::Members);
+
+    let app_ok = laravel::Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_URL", "https://saas.example.com"),
+            ("REVERB_APP_ID", "app-direct-ok"),
+            ("REVERB_APP_KEY", "k"),
+            ("REVERB_APP_SECRET", "s"),
+        ]))
+        .with_providers(move |p| {
+            p.add(provider_ok);
+        })
+        .with_config(|c, _| {
+            c.reverb.apps[0].client_events = ClientEvents::Members;
+            c.reverb.apps[0].allowed_origins = vec!["saas.example.com".into()];
+        })
+        .create();
+
+    app_ok
+        .boot()
+        .await
+        .expect("explicit allow_reverb_client_events(Members) must boot");
+
+    // 3. `ClientEvents::All` is STILL refused even if `.allow_reverb_client_events(ClientEvents::All)`!
+    let cfg_all = TenantConfig::new(tpl);
+    let provider_all = TenantedServiceProvider::new(cfg_all)
+        .with_subdomain("saas.example.com")
+        .allow_public_tenants()
+        .allow_reverb_client_events(ClientEvents::All);
+
+    let app_all = laravel::Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_URL", "https://saas.example.com"),
+            ("REVERB_APP_ID", "app-direct-all"),
+            ("REVERB_APP_KEY", "k"),
+            ("REVERB_APP_SECRET", "s"),
+        ]))
+        .with_providers(move |p| {
+            p.add(provider_all);
+        })
+        .with_config(|c, _| {
+            c.reverb.apps[0].client_events = ClientEvents::All;
+            c.reverb.apps[0].allowed_origins = vec!["saas.example.com".into()];
+        })
+        .create();
+
+    let err_all = app_all
+        .boot()
+        .await
+        .expect_err("ClientEvents::All must always be refused in production");
+    assert!(format!("{err_all:#}").contains("ClientEvents::All"));
+}
+
+#[tokio::test]
+async fn framework_internal_cache_keys_are_strictly_narrowed_and_trust_proxies_warns() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_middleware(|m, _| {
+            m.trust_proxies(["*"]);
+        })
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .auto_create(true)
+                .subdomain("saas.test")
+                .allow_public_tenants();
+        })
+        .create();
+    // Boots cleanly while exercising the TrustProxies::All + host tenancy warning path.
+    app.boot().await.unwrap();
+
+    app.scope(async || -> laravel::Result<()> {
+        // 1. Real `laravel::rate_limit` key (`rate_limit:<32 lowercase hex>`) succeeds outside tenant scope.
+        let quota = laravel::rate_limit::attempt(
+            "public-login:198.51.100.1",
+            laravel::rate_limit::Limit::per_minute(10),
+        )
+        .await?
+        .expect("within limit");
+        assert_eq!(quota.remaining(), 9);
+
+        // 2. Valid schedule mutex lock formats (`framework/schedule-<64 lowercase hex>[:overlap|:<minute>]`) succeed.
+        let sched_hash = "0123456789abcdef".repeat(4);
+        let sched_overlap = format!("framework/schedule-{sched_hash}:overlap");
+        let sched_minute = format!("framework/schedule-{sched_hash}:29500000");
+        laravel::cache::put(&sched_overlap, "1", 60.seconds()).await?;
+        laravel::cache::put(&sched_minute, "1", 60.seconds()).await?;
+
+        // 3. Valid queue debounce keys (`laravel:debounce:{job}:{id}`) succeed.
+        laravel::cache::put("laravel:debounce:app::jobs::SyncOrder:42", "id1", 60.seconds()).await?;
+        laravel::cache::put("laravel:debounce-wait:app::jobs::SyncOrder:42", "123", 60.seconds()).await?;
+
+        // 4. Spoofed / loose keys MUST fail closed with `NoTenant` outside tenant scope!
+        for spoofed in [
+            "rate_limit:user_secret",
+            "rate_limit:short",
+            "rate_limit:0123456789ABCDEF0123456789ABCDEF", // uppercase not emitted by hex::encode
+            "rate_limit:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", // non-hex
+            "framework/schedule-custom",
+            &format!("framework/schedule-{sched_hash}:evil"),
+            "laravel:debounce:missing_id_separator",
+            "laravel:debounce:bad job:42",
+            "laravel:debounce-wait::42",
+        ] {
+            let err = laravel::cache::put(spoofed, "x", 60.seconds())
+                .await
+                .unwrap_err();
+            assert!(
+                TenantedError::is_no_tenant(&err),
+                "spoofed key `{spoofed}` must fail closed with NoTenant, got: {err}"
+            );
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn missing_tenant_authorizer_error_message_recommends_trust_signed_session() {
+    let msg = TenantedError::MissingTenantAuthorizer {
+        tenant: "acme".into(),
+    }
+    .to_string();
+    assert!(msg.contains(".authorize_tenant(...)"), "got: {msg}");
+    assert!(msg.contains(".trust_signed_session()"), "got: {msg}");
+    assert!(msg.contains(".allow_public_tenants()"), "got: {msg}");
+    assert!(
+        !msg.contains("use `.session(...)`"),
+        "stale misleading `.session(...)` hint must be removed, got: {msg}"
+    );
 }

@@ -2,6 +2,15 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.4.1] - 2026-12-07
+
+### Security Hardening
+- **Durable, non-evictable cache epochs (`_tenanted_cache_epochs`)**: Per-tenant key & lock cache epochs are now persisted in a durable central/landlord DB table (auto-created across SQLite, PostgreSQL, and MySQL/MariaDB) in addition to the backing cache store. Redis `allkeys-lru` eviction or node restarts can no longer reset an epoch back to `0` or resurrect deleted/flushed tenant keys on slug reuse. Also fixed `evict_all` to bump both key and lock epochs across repository-wrapped stores.
+- **Runtime fail-closed `/broadcasting/auth` enforcement**: `TenantedBroadcastMiddleware` now rejects (`403 Forbidden`) any `POST /broadcasting/auth` subscription (JSON or form-encoded) whose `channel_name` is not strictly prefixed for the active authorized tenant (`private-tenant.{id}.*`, `presence-tenant.{id}.*`, `private-cache-tenant.{id}.*`, `presence-cache-tenant.{id}.*`) unless explicitly allowlisted via `.allow_unscoped_broadcast_channel(...)` / `.allow_unscoped_broadcast_channels()`.
+- **All named cache stores tenant-scoped by default**: `configure_tenanted_cache` now automatically wraps every pre-existing named store (`redis`, `database`, `memory`, `file`, `failover`, etc.) with `TenantedCacheStore` sharing the same durable epochs (keeping `"central"` / `"landlord"` explicitly unwrapped). Calling `laravel::cache::store("redis")` is now tenant-scoped by default.
+- **Direct-provider Reverb `ClientEvents::Members` boot enforcement**: `TenantedServiceProvider::boot()` now also refuses `ClientEvents::Members` in production/staging unless `.allow_reverb_client_events(ClientEvents::Members)` was explicitly configured (preventing `config.discover("app")` from silently reverting whisper hardening).
+- **Tightened framework-internal cache key allowlist & wildcard proxy warning**: Narrowed `is_framework_internal_key` to exact `laravel-rust` rate-limit/schedule/debounce key formats, added a `boot()` warning when host/subdomain tenancy runs with wildcard `TrustProxies::All` / Laravel Cloud, and updated `MissingTenantAuthorizer`'s hint text.
+
 ## [0.4.0] - 2026-12-07
 
 ### Breaking Security Hardening

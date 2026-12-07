@@ -28,6 +28,7 @@
 //! ```
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use laravel::config::reverb::ClientEvents;
 use laravel::db::AnyTransaction;
@@ -261,6 +262,25 @@ impl TenancyBuilder {
     /// [`crate::broadcast::guard_channel`].
     pub fn allow_public_broadcast_channel(&mut self) -> &mut Self {
         self.config.allow_public_broadcast_channel = true;
+        self
+    }
+
+    /// Explicitly allowlist one unscoped (non-tenant-prefixed) broadcast channel name or pattern
+    /// on `POST /broadcasting/auth` (for example `"private-system.announcements"`,
+    /// `"private-system.{topic}"`, or `"private-system.*"`).
+    pub fn allow_unscoped_broadcast_channel(&mut self, pattern: impl Into<String>) -> &mut Self {
+        let pattern = pattern.into();
+        if !pattern.trim().is_empty() {
+            self.config.allowed_unscoped_broadcast_channels.push(pattern);
+        }
+        self
+    }
+
+    /// Explicitly opt out of the fail-closed unscoped broadcast channel gate on
+    /// `POST /broadcasting/auth` for all channels. Prefer
+    /// [`Self::allow_unscoped_broadcast_channel`] for specific shared channels.
+    pub fn allow_unscoped_broadcast_channels(&mut self) -> &mut Self {
+        self.config.allow_unscoped_broadcast_channels = true;
         self
     }
 
@@ -537,7 +557,9 @@ impl TenancyBuilder {
         let explicit_base_domain = self.middleware.as_ref().and_then(|m| m.base_domain.clone());
         let explicit_landlord = self.config.landlord_connection.clone();
 
-        let mut provider = TenantedServiceProvider::from_builder(self.config, self.env_overrides);
+        let trust_proxies_all = Arc::new(AtomicBool::new(false));
+        let mut provider = TenantedServiceProvider::from_builder(self.config, self.env_overrides)
+            .with_trust_proxies_flag(Arc::clone(&trust_proxies_all));
         if let Some(mw) = self.middleware {
             provider = provider.with_middleware(mw);
         }
@@ -605,16 +627,33 @@ impl TenancyBuilder {
             );
 
             if auto_cache {
-                let ctx_key = cfg
+                let (ctx_key, auto_central, auto_landlord) = cfg
                     .get::<TenantedRuntimeHandles>()
-                    .map(|h| h.context_key.clone())
-                    .unwrap_or_else(|| "tenant".into());
-                let wrapped =
-                    configure_tenanted_cache(cfg, &ctx_key, allow_untenanted_cache, set_default_cache);
+                    .map(|h| {
+                        (
+                            h.context_key.clone(),
+                            h.auto_central_cache_store,
+                            h.auto_landlord_cache_store,
+                        )
+                    })
+                    .unwrap_or_else(|| ("tenant".into(), true, true));
+                let wrapped = configure_tenanted_cache(
+                    cfg,
+                    &ctx_key,
+                    allow_untenanted_cache,
+                    set_default_cache,
+                    auto_central,
+                    auto_landlord,
+                );
                 if let Some(mut handles) = cfg.get::<TenantedRuntimeHandles>().cloned() {
                     handles.wrapped_cache_stores = wrapped;
                     cfg.set(handles);
                 }
+            }
+        })
+        .with_middleware(move |mw, _| {
+            if format!("{:?}", mw.proxies) == "All" {
+                trust_proxies_all.store(true, Ordering::Relaxed);
             }
         });
 

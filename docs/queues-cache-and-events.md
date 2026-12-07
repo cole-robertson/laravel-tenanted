@@ -66,7 +66,7 @@ Sharing one cache namespace across tenants is one of the most common sources of 
 When you use `.with_tenancy()` or `.with_tenancy_using(...)`, `laravel-tenanted` **automatically** registers the `"tenanted"` cache driver and sets it as your default cache store!
 
 Now **vanilla `laravel::cache::get` / `put` / `forget` / `flush` / `lock`** automatically:
-- Prefix every cache key with `tenant:{id}:` and every atomic lock with `tenant:{id}:lock:`, wrapping your configured backing store (Memory, Redis, Database, etc.) with persisted per-tenant epochs so `flush()` and `delete()` invalidate across cluster nodes and restarts
+- Prefix every cache key with `tenant:{id}:` and every atomic lock with `tenant:{id}:lock:`, automatically wrapping **every** configured store (default AND named stores like `"redis"`, `"database"`, `"memory"`, `"failover"`) with durable central-DB-backed per-tenant epochs (`_tenanted_cache_epochs`) so `flush()` and `delete()` invalidate across cluster nodes, restarts, and Redis `allkeys-lru` evictions (use `laravel::cache::store("central")` when you intentionally want shared central cache)
 - Isolate `laravel::cache::flush()` strictly to the active tenant (without wiping other tenants or breaking active atomic locks!)
 - Invalidate all cached keys & locks for a tenant automatically on `TenantManager::delete(...)` so recreated tenant slugs never resurrect stale data
 - Automatically route framework-internal keys (`rate_limit:`, `laravel:debounce:`, `framework/schedule-`) to `central:` and pin central DB connections for database-backed `queue`/`session`/`cache` drivers

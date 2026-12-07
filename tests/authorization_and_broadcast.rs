@@ -954,7 +954,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
 
     // 2. Authorized member Alice subscribing to `private-tenant.acme.live-volume.1` -> 200 OK + signed grant!
     let auth_ok = app
-        .post("/broadcasting/auth")
+        .post("http://acme.rt.test/broadcasting/auth")
         .header("x-user", "alice")
         .header("accept", "application/json")
         .json(serde_json::json!({
@@ -972,7 +972,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
     );
 
     // Authorized member Alice subscribing to non-existent site #999 in `acme` -> 403 (handler queried acme's DB!)
-    app.post("/broadcasting/auth")
+    app.post("http://acme.rt.test/broadcasting/auth")
         .header("x-user", "alice")
         .header("accept", "application/json")
         .json(serde_json::json!({
@@ -984,7 +984,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
 
     // Presence channel for authorized member Alice -> 200 OK with `auth` + `channel_data`!
     let pres_ok = app
-        .post("/broadcasting/auth")
+        .post("http://acme.rt.test/broadcasting/auth")
         .header("x-user", "alice")
         .header("accept", "application/json")
         .json(serde_json::json!({
@@ -1057,7 +1057,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
         .create();
 
     app_noauth
-        .post("/broadcasting/auth")
+        .post("http://victim.noauth.test/broadcasting/auth")
         .header("accept", "application/json")
         .json(serde_json::json!({
             "socket_id": "123.456",

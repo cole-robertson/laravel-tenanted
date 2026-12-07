@@ -12,7 +12,7 @@ use laravel::config::database::ConnectionConfig;
 use laravel::context::Context;
 use laravel::db::{AnyConnection, Builder, DatabaseManager};
 
-use crate::cache::TenantCacheEpochs;
+use crate::cache::{DurableEpochStore, TenantCacheEpochs};
 use crate::config::{MigrationKind, TenantConfig, TenantMigration, TenantPoolStats};
 use crate::error::{NO_TENANT_CONNECTION, TenantedError, sanitize_tenant_id};
 use crate::events::{
@@ -381,6 +381,13 @@ impl TenantManager {
             .landlord_connection
             .clone()
             .unwrap_or_else(|| db.default_connection_name());
+
+        if !landlord_connection.is_empty() && landlord_connection != NO_TENANT_CONNECTION {
+            cache_epochs.attach_durable_store(Arc::new(DurableEpochStore::new(
+                Arc::clone(&db),
+                landlord_connection.clone(),
+            )));
+        }
 
         let mgr = Self {
             db,

@@ -134,7 +134,7 @@ impl fmt::Display for TenantedError {
             }
             Self::MissingTenantAuthorizer { tenant } => write!(
                 f,
-                "refusing to open tenant `{tenant}` from untrusted HTTP input without a tenant authorizer — configure `.authorize_tenant(...)`, use `.session(...)`, or explicitly opt in with `.allow_public_tenants()`"
+                "refusing to open tenant `{tenant}` without a tenant authorizer — configure `.authorize_tenant(...)`, `.trust_signed_session()` (for session resolvers), or explicitly opt in with `.allow_public_tenants()`"
             ),
             Self::TenantAuthorizationNotConfigured { resolver } => write!(
                 f,

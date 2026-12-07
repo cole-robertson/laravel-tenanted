@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use laravel::cache::{CacheManager, MemoryStore};
 use laravel::config::cache::StoreConfig;
@@ -79,9 +80,13 @@ pub(crate) struct TenantedRuntimeHandles {
     pub connection_prefix: String,
     pub storage_prefix: String,
     pub allow_public_broadcast_channel: bool,
+    pub allow_unscoped_broadcast_channels: bool,
+    pub allowed_unscoped_broadcast_channels: Vec<String>,
     pub allow_public_disk: bool,
     pub cache_epochs: Arc<TenantCacheEpochs>,
     pub wrapped_cache_stores: HashSet<String>,
+    pub auto_central_cache_store: bool,
+    pub auto_landlord_cache_store: bool,
     pub middleware_target: MiddlewareTarget,
     pub has_middleware: bool,
 }
@@ -130,6 +135,7 @@ pub struct TenantedServiceProvider {
     trust_subdomain_hosts: bool,
     install_global: bool,
     cache_epochs: Arc<TenantCacheEpochs>,
+    trust_proxies_all: Arc<AtomicBool>,
 }
 
 impl TenantedServiceProvider {
@@ -152,6 +158,7 @@ impl TenantedServiceProvider {
             trust_subdomain_hosts: true,
             install_global: false,
             cache_epochs: Arc::new(TenantCacheEpochs::new()),
+            trust_proxies_all: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -177,7 +184,13 @@ impl TenantedServiceProvider {
             trust_subdomain_hosts: true,
             install_global: false,
             cache_epochs: Arc::new(TenantCacheEpochs::new()),
+            trust_proxies_all: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn with_trust_proxies_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.trust_proxies_all = flag;
+        self
     }
 
     /// Attach a pre-configured [`ResolveTenantMiddleware`] to the HTTP middleware stack.
@@ -258,6 +271,21 @@ impl TenantedServiceProvider {
     /// non-local/production environments.
     pub fn allow_wildcard_reverb_origins(mut self) -> Self {
         self.allow_wildcard_reverb_origins = true;
+        self
+    }
+
+    /// Explicitly allowlist one unscoped (non-tenant-prefixed) broadcast channel name or pattern
+    /// on `POST /broadcasting/auth` (for example `"private-system.announcements"`,
+    /// `"private-system.{topic}"`, or `"private-system.*"`).
+    pub fn allow_unscoped_broadcast_channel(mut self, pattern: impl Into<String>) -> Self {
+        self.config = self.config.allow_unscoped_broadcast_channel(pattern);
+        self
+    }
+
+    /// Explicitly opt out of the fail-closed unscoped broadcast channel gate on
+    /// `POST /broadcasting/auth` for all channels.
+    pub fn allow_unscoped_broadcast_channels(mut self) -> Self {
+        self.config = self.config.allow_unscoped_broadcast_channels();
         self
     }
 
@@ -524,64 +552,159 @@ pub(crate) fn harden_reverb_config(
     }
 }
 
-/// Configure `"central"`, `"landlord"`, and `"tenanted"` cache stores, wrapping the app's
-/// configured external backing store (`database`, `redis`, `failover`, or custom) when present.
+fn is_external_cache_store(cfg: &StoreConfig) -> bool {
+    !matches!(cfg, StoreConfig::Memory | StoreConfig::Discard)
+}
+
+fn rewrite_failover_targets(mut cfg: StoreConfig, wrapped_names: &HashSet<String>) -> StoreConfig {
+    if let StoreConfig::Failover(ref mut failover) = cfg {
+        for store_name in &mut failover.stores {
+            if wrapped_names.contains(store_name.as_str()) {
+                *store_name = format!("__tenanted_backing_{store_name}");
+            }
+        }
+    }
+    cfg
+}
+
+/// Configure `"central"`, `"landlord"`, `"tenanted"`, AND wrap ALL pre-existing named cache stores
+/// (`"memory"`, `"redis"`, `"database"`, `"failover"`, custom stores, etc.) with
+/// [`TenantedCacheStore`] so `laravel::cache::store("redis")` / `store("memory")` are tenant-scoped
+/// by default and share the exact same [`TenantCacheEpochs`] + durable DB epoch store.
 pub(crate) fn configure_tenanted_cache(
     config: &mut Config,
     context_key: &str,
     allow_untenanted: bool,
     set_default: bool,
+    auto_central: bool,
+    auto_landlord: bool,
 ) -> HashSet<String> {
     let orig_default = config.cache.default.clone();
-    let orig_cfg = if orig_default != "tenanted" {
-        config.cache.stores.get(&orig_default).cloned()
-    } else {
-        None
-    };
 
-    // Always provide non-tenanted `"central"` and `"landlord"` stores for shared application data.
-    let central_store_cfg = orig_cfg.clone().unwrap_or(StoreConfig::Memory);
-    config
+    let names_to_wrap: Vec<String> = config
         .cache
         .stores
-        .entry("central".into())
-        .or_insert_with(|| central_store_cfg.clone());
-    config
+        .iter()
+        .filter_map(|(name, store_cfg)| {
+            if name == "tenanted"
+                || name == "central"
+                || name == "landlord"
+                || name.starts_with("__tenanted_backing")
+                || store_cfg.driver().eq_ignore_ascii_case("tenanted")
+            {
+                None
+            } else {
+                Some(name.clone())
+            }
+        })
+        .collect();
+
+    let mut all_wrapped_names: HashSet<String> = config
         .cache
         .stores
-        .entry("landlord".into())
-        .or_insert(central_store_cfg);
+        .iter()
+        .filter(|(name, store_cfg)| {
+            *name != "tenanted"
+                && *name != "central"
+                && *name != "landlord"
+                && !name.starts_with("__tenanted_backing")
+                && store_cfg.driver().eq_ignore_ascii_case("tenanted")
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &names_to_wrap {
+        all_wrapped_names.insert(name.clone());
+    }
 
-    // If the app configured an external store as default (e.g. `database`, `redis`, `failover`),
-    // register it under `"__tenanted_backing"` so `"tenanted"` wraps that REAL store instead of
-    // silently falling back to in-memory storage!
-    let backing_store = match &orig_cfg {
-        Some(StoreConfig::Memory) | Some(StoreConfig::Discard) | None => None,
-        Some(StoreConfig::Custom(c)) if c.driver.eq_ignore_ascii_case("tenanted") => None,
-        Some(external) => {
+    // Move every pre-existing named store to `__tenanted_backing_{name}` and wrap the original
+    // name in `TenantedCacheStore` sharing the application's `TenantCacheEpochs`.
+    for name in &names_to_wrap {
+        if let Some(raw_cfg) = config.cache.stores.get(name).cloned() {
+            let backing_name = format!("__tenanted_backing_{name}");
+            let external = is_external_cache_store(&raw_cfg);
+            let backing_cfg = rewrite_failover_targets(raw_cfg, &all_wrapped_names);
+            config.cache.stores.insert(backing_name.clone(), backing_cfg);
+
+            let mut settings = TenantedCacheSettings::default()
+                .context_key(context_key.to_owned())
+                .backing_store(backing_name)
+                .external_backing(external);
+            if allow_untenanted {
+                settings = settings.allow_untenanted();
+            }
             config
                 .cache
                 .stores
-                .insert("__tenanted_backing".into(), external.clone());
-            Some("__tenanted_backing".to_owned())
+                .insert(name.clone(), StoreConfig::custom("tenanted").settings(settings).into());
         }
+    }
+
+    // Resolve the raw backing store corresponding to the original default store.
+    let orig_backing_name = if orig_default != "tenanted" {
+        let candidate = format!("__tenanted_backing_{orig_default}");
+        config.cache.stores.contains_key(&candidate).then_some(candidate)
+    } else {
+        None
     };
+    let orig_raw_cfg = orig_backing_name
+        .as_ref()
+        .and_then(|b| config.cache.stores.get(b).cloned())
+        .or_else(|| {
+            if orig_default != "tenanted" {
+                config
+                    .cache
+                    .stores
+                    .get(&orig_default)
+                    .filter(|s| !s.driver().eq_ignore_ascii_case("tenanted"))
+                    .cloned()
+            } else {
+                None
+            }
+        });
 
-    let mut settings = TenantedCacheSettings::default().context_key(context_key.to_owned());
-    if allow_untenanted {
-        settings = settings.allow_untenanted();
-    }
-    if let Some(backing) = backing_store {
-        settings = settings.backing_store(backing);
-    }
-
-    let should_replace_tenanted = !config.cache.stores.contains_key("tenanted")
-        || orig_default != "tenanted";
-    if should_replace_tenanted {
+    // Always provide clean, unwrapped `"central"` and `"landlord"` stores pointing at the raw
+    // original default store configuration.
+    if orig_default != "tenanted" {
+        let central_cfg = orig_raw_cfg.clone().unwrap_or(StoreConfig::Memory);
+        if auto_central || !config.cache.stores.contains_key("central") {
+            config
+                .cache
+                .stores
+                .insert("central".into(), central_cfg.clone());
+        }
+        if auto_landlord || !config.cache.stores.contains_key("landlord") {
+            config.cache.stores.insert("landlord".into(), central_cfg);
+        }
+    } else {
         config
             .cache
             .stores
-            .insert("tenanted".into(), StoreConfig::custom("tenanted").settings(settings).into());
+            .entry("central".into())
+            .or_insert(StoreConfig::Memory);
+        config
+            .cache
+            .stores
+            .entry("landlord".into())
+            .or_insert(StoreConfig::Memory);
+    }
+
+    let should_replace_tenanted =
+        !config.cache.stores.contains_key("tenanted") || orig_default != "tenanted";
+    if should_replace_tenanted {
+        let external = orig_raw_cfg.as_ref().is_some_and(is_external_cache_store);
+        let mut settings = TenantedCacheSettings::default()
+            .context_key(context_key.to_owned())
+            .external_backing(external);
+        if allow_untenanted {
+            settings = settings.allow_untenanted();
+        }
+        if let Some(backing) = orig_backing_name {
+            settings = settings.backing_store(backing);
+        }
+        config.cache.stores.insert(
+            "tenanted".into(),
+            StoreConfig::custom("tenanted").settings(settings).into(),
+        );
     }
 
     if set_default {
@@ -626,13 +749,17 @@ impl ServiceProvider for TenantedServiceProvider {
             self.allow_wildcard_reverb_origins,
         );
 
-        // 3. Configure `"central"`, `"landlord"`, and `"tenanted"` cache stores.
+        // 3. Configure `"central"`, `"landlord"`, `"tenanted"`, and wrap all named cache stores.
+        let auto_central_cache_store = !config.cache.stores.contains_key("central");
+        let auto_landlord_cache_store = !config.cache.stores.contains_key("landlord");
         let wrapped_cache_stores = if self.register_cache_driver {
             configure_tenanted_cache(
                 config,
                 &resolved_cfg.context_key,
                 self.allow_untenanted_cache,
                 self.set_default_cache,
+                auto_central_cache_store,
+                auto_landlord_cache_store,
             )
         } else {
             HashSet::new()
@@ -644,9 +771,15 @@ impl ServiceProvider for TenantedServiceProvider {
             connection_prefix: resolved_cfg.connection_prefix.clone(),
             storage_prefix: resolved_cfg.storage_prefix.clone(),
             allow_public_broadcast_channel: resolved_cfg.allow_public_broadcast_channel,
+            allow_unscoped_broadcast_channels: resolved_cfg.allow_unscoped_broadcast_channels,
+            allowed_unscoped_broadcast_channels: resolved_cfg
+                .allowed_unscoped_broadcast_channels
+                .clone(),
             allow_public_disk: resolved_cfg.allow_public_disk,
             cache_epochs: Arc::clone(&self.cache_epochs),
             wrapped_cache_stores,
+            auto_central_cache_store,
+            auto_landlord_cache_store,
             middleware_target: self.middleware_target,
             has_middleware: resolved_mw.is_some(),
         });
@@ -673,9 +806,9 @@ impl ServiceProvider for TenantedServiceProvider {
                 }
             });
 
-        // Always register `TenantedBroadcastMiddleware` globally so `tenanted_presence` responses
-        // automatically prefix `user_id` with `"{tenant}:{raw_id}"` and re-sign.
-        app.middleware().append(TenantedBroadcastMiddleware);
+        if format!("{:?}", app.middleware().proxies) == "All" {
+            self.trust_proxies_all.store(true, Ordering::Relaxed);
+        }
 
         if let Some(mw) = resolved.middleware {
             if self.trust_subdomain_hosts
@@ -699,31 +832,45 @@ impl ServiceProvider for TenantedServiceProvider {
                 }
                 app.middleware().trust_hosts(hosts);
             }
+            // Always register `TenantedBroadcastMiddleware` AFTER `ResolveTenantMiddleware` so it
+            // sees the active tenant on `POST /broadcasting/auth` (enforcing fail-closed channel
+            // scoping AND rewriting presence `user_id` to `"{tenant}:{raw_id}"`).
             match self.middleware_target {
                 MiddlewareTarget::Global => {
                     app.middleware().append(mw);
+                    app.middleware().append(TenantedBroadcastMiddleware);
                 }
                 MiddlewareTarget::Web => {
                     app.middleware().web(move |web| {
                         web.append(mw);
+                        web.append(TenantedBroadcastMiddleware);
                     });
                 }
                 MiddlewareTarget::Api => {
-                    app.middleware().api(move |api| {
-                        api.append(mw);
-                    });
+                    app.middleware()
+                        .api(move |api| {
+                            api.append(mw);
+                            api.append(TenantedBroadcastMiddleware);
+                        })
+                        .web(|web| {
+                            web.append(TenantedBroadcastMiddleware);
+                        });
                 }
                 MiddlewareTarget::WebAndApi => {
                     let mw_web = mw.clone();
                     app.middleware()
                         .web(move |web| {
                             web.append(mw_web);
+                            web.append(TenantedBroadcastMiddleware);
                         })
                         .api(move |api| {
                             api.append(mw);
+                            api.append(TenantedBroadcastMiddleware);
                         });
                 }
             }
+        } else {
+            app.middleware().append(TenantedBroadcastMiddleware);
         }
 
         if self.register_commands {
@@ -756,7 +903,9 @@ impl ServiceProvider for TenantedServiceProvider {
                         .with_epochs(epochs)
                         .context_key(ctx_key);
                     if let Some(settings) = settings {
-                        store = store.context_key(settings.context_key);
+                        store = store
+                            .context_key(settings.context_key)
+                            .with_external_backing(settings.is_external_backing);
                         if settings.allow_landlord {
                             store = store.allow_landlord();
                         }
@@ -799,6 +948,23 @@ impl ServiceProvider for TenantedServiceProvider {
                 }
                 .into());
             }
+            if reverb_app.client_events == ClientEvents::Members
+                && self.reverb_client_events != Some(ClientEvents::Members)
+            {
+                if is_prod_like {
+                    return Err(TenantedError::UnsafeReverbConfig {
+                        reason: format!(
+                            "Reverb app `{}` has `client_events = ClientEvents::Members` in APP_ENV={env_str} without explicit `.allow_reverb_client_events(ClientEvents::Members)` opt-in (for example, overwritten after `TenantedServiceProvider::config` by app config discovery or `.with_config(...)`). Use `ClientEvents::None` (default) or explicitly opt in with `.allow_reverb_client_events(ClientEvents::Members)`.",
+                            reverb_app.id
+                        ),
+                    }
+                    .into());
+                }
+                tracing::warn!(
+                    reverb_app = %reverb_app.id,
+                    "laravel-tenanted: Reverb app has `client_events = ClientEvents::Members` without `.allow_reverb_client_events(ClientEvents::Members)` — this will refuse to boot in production/staging."
+                );
+            }
             let has_wildcard = reverb_app
                 .allowed_origins
                 .iter()
@@ -827,7 +993,7 @@ impl ServiceProvider for TenantedServiceProvider {
             .and_then(|s| s.middleware.clone())
             .or_else(|| self.effective_middleware());
 
-        if let Some(mw) = resolved_mw
+        if let Some(ref mw) = resolved_mw
             && mw.requires_authorizer()
         {
             let resolver = mw.resolver_description();
@@ -840,12 +1006,65 @@ impl ServiceProvider for TenantedServiceProvider {
             );
         }
 
-        // 3. Eagerly resolve the singleton so `require_tenant` fail-closed mode is armed before the
-        //    first request, job, or console command executes.
+        // 3. Warn when host/subdomain tenant resolution runs with wildcard `TrustProxies::All` or
+        //    Laravel Cloud automatic proxy trust so operators verify edge `X-Forwarded-Host` stripping.
+        if resolved_mw
+            .as_ref()
+            .is_some_and(|mw| mw.base_domain.is_some())
+            && (app.config().app.laravel_cloud
+                || self.trust_proxies_all.load(Ordering::Relaxed))
+        {
+            tracing::warn!(
+                laravel_cloud = app.config().app.laravel_cloud,
+                trust_proxies_all = self.trust_proxies_all.load(Ordering::Relaxed),
+                "laravel-tenanted: host/subdomain tenant resolution is active with wildcard `TrustProxies::All` (or Laravel Cloud proxy trust). Ensure your edge load balancer / reverse proxy strips or overwrites client-supplied `X-Forwarded-Host` headers on every ingress request so untrusted clients cannot spoof tenant subdomains."
+            );
+        }
+
+        // 4. Eagerly resolve the singleton so `require_tenant` fail-closed mode and durable cache
+        //    epoch persistence are armed before the first request, job, or console command executes.
         let mgr: Arc<TenantManager> = app.resolve::<TenantManager>().await?;
         if self.install_global {
             set_global_manager(mgr);
         }
+
+        // 5. If the default cache store is backed by an external store (Redis/Database/Failover),
+        //    probe durable central DB epoch table availability once and warn clearly if missing.
+        let default_store_name = &app.config().cache.default;
+        let default_is_external = app
+            .config()
+            .cache
+            .stores
+            .get(default_store_name)
+            .and_then(|s| match s {
+                StoreConfig::Custom(c) if c.driver.eq_ignore_ascii_case("tenanted") => {
+                    let backing_name = format!("__tenanted_backing_{default_store_name}");
+                    if let Some(b) = app.config().cache.stores.get(&backing_name) {
+                        Some(is_external_cache_store(b))
+                    } else {
+                        app.config()
+                            .cache
+                            .stores
+                            .get("central")
+                            .map(is_external_cache_store)
+                    }
+                }
+                other => Some(is_external_cache_store(other)),
+            })
+            .unwrap_or(false);
+
+        if default_is_external {
+            if let Some(durable) = self.cache_epochs.durable_store() {
+                if let Err(err) = durable.probe().await {
+                    durable.warn_unavailable_once(&err.to_string());
+                }
+            } else {
+                tracing::warn!(
+                    "laravel-tenanted: external default cache store `{default_store_name}` is configured without a durable central/landlord DB epoch store; configure a reachable central database connection so Redis `allkeys-lru` eviction cannot reset tenant cache epochs."
+                );
+            }
+        }
+
         Ok(())
     }
 }

@@ -141,6 +141,14 @@ pub struct TenantConfig {
     /// Whether `laravel_tenanted::broadcast::public(...)` / `public_for(...)` is allowed (default
     /// `false` — fail-closed against unauthenticated public broadcast channels).
     pub allow_public_broadcast_channel: bool,
+    /// Whether `POST /broadcasting/auth` allows unscoped (non-tenant-prefixed) broadcast channels
+    /// globally (default `false` — fail-closed against accidental `ch.private("orders.{id}", ...)`
+    /// or cross-tenant subscriptions).
+    pub allow_unscoped_broadcast_channels: bool,
+    /// Specific unscoped wire channel names or patterns explicitly allowlisted on
+    /// `POST /broadcasting/auth` (e.g. `"private-system.announcements"`, `"private-system.{topic}"`,
+    /// or `"private-system.*"`).
+    pub allowed_unscoped_broadcast_channels: Vec<String>,
     /// Whether `laravel_tenanted::storage_disk("public")` (or any publicly-mounted local disk) is
     /// allowed for tenant files (default `false` — fail-closed against unauthenticated public file
     /// access).
@@ -197,6 +205,8 @@ impl TenantConfig {
             storage_prefix: "tenants".into(),
             cleanup_storage_disks: Vec::new(),
             allow_public_broadcast_channel: false,
+            allow_unscoped_broadcast_channels: false,
+            allowed_unscoped_broadcast_channels: Vec::new(),
             allow_public_disk: false,
             terminate_reverb_on_delete: false,
             lister: None,
@@ -352,6 +362,25 @@ impl TenantConfig {
     /// channels). Off by default.
     pub fn allow_public_broadcast_channel(mut self) -> Self {
         self.allow_public_broadcast_channel = true;
+        self
+    }
+
+    /// Explicitly allowlist one unscoped (non-tenant-prefixed) broadcast channel name or pattern
+    /// on `POST /broadcasting/auth` (for example `"private-system.announcements"`,
+    /// `"private-system.{topic}"`, or `"private-system.*"`).
+    pub fn allow_unscoped_broadcast_channel(mut self, pattern: impl Into<String>) -> Self {
+        let pattern = pattern.into();
+        if !pattern.trim().is_empty() {
+            self.allowed_unscoped_broadcast_channels.push(pattern);
+        }
+        self
+    }
+
+    /// Explicitly opt out of the fail-closed unscoped broadcast channel gate on
+    /// `POST /broadcasting/auth` for all channels. Prefer
+    /// [`Self::allow_unscoped_broadcast_channel`] for specific shared channels.
+    pub fn allow_unscoped_broadcast_channels(mut self) -> Self {
+        self.allow_unscoped_broadcast_channels = true;
         self
     }
 

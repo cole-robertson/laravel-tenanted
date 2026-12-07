@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{TenantedError, sanitize_tenant_id};
-use crate::manager::resolve_manager;
+use crate::manager::{active_tenant_checked, resolve_manager};
 use crate::provider::TenantedRuntimeHandles;
 
 /// Reserved channel capture name used by [`TenantedChannelsExt`].
@@ -573,22 +573,180 @@ async fn reverb_list_channel_users(
     Ok(users)
 }
 
-/// Global middleware automatically registered by [`crate::TenantedServiceProvider`] that rewrites
-/// presence `channel_data.user_id` to `"{tenant}:{raw_user_id}"` (and re-signs the Reverb auth
-/// grant) whenever a [`TenantedChannelsExt::tenanted_presence`] or
-/// [`TenantedChannelsExt::tenanted_presence_cache`] handler authorizes a subscriber.
+fn is_broadcast_auth_path(path: &str) -> bool {
+    path.trim_end_matches('/') == "/broadcasting/auth"
+}
+
+fn validate_wire_channel_name(wire: &str) -> bool {
+    if wire.is_empty() || wire.len() > MAX_REVERB_CHANNEL_LENGTH {
+        return false;
+    }
+    if wire.starts_with('.') || wire.ends_with('.') || wire.contains("..") {
+        return false;
+    }
+    wire.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'=' | b'@' | b',' | b';')
+    })
+}
+
+/// Returns `true` if `channel_name` matches an explicitly allowlisted unscoped pattern
+/// (exact wire match, trailing `.*` prefix match, or dot-separated `{param}` pattern).
+pub(crate) fn matches_unscoped_channel_pattern(pattern: &str, channel_name: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == channel_name {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*")
+        && !prefix.is_empty()
+    {
+        return channel_name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|rest| !rest.is_empty());
+    }
+    let pat_segs: Vec<&str> = pattern.split('.').collect();
+    let ch_segs: Vec<&str> = channel_name.split('.').collect();
+    if pat_segs.len() != ch_segs.len() {
+        return false;
+    }
+    pat_segs.iter().zip(ch_segs.iter()).all(|(p, c)| {
+        if let Some(param) = p.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            !param.is_empty() && !c.is_empty()
+        } else {
+            p == c
+        }
+    })
+}
+
+fn channel_matches_active_tenant(channel_name: &str, active_tenant: &str) -> bool {
+    for prefix in [
+        format!("private-tenant.{active_tenant}."),
+        format!("presence-tenant.{active_tenant}."),
+        format!("private-cache-tenant.{active_tenant}."),
+        format!("presence-cache-tenant.{active_tenant}."),
+    ] {
+        if let Some(suffix) = channel_name.strip_prefix(&prefix) {
+            return validate_channel_suffix(suffix, false).is_ok();
+        }
+    }
+    false
+}
+
+/// Extract `channel_name` from a loaded `POST /broadcasting/auth` request, rejecting ambiguous
+/// duplicate `channel_name` form fields to prevent HTTP parameter pollution.
+fn extract_requested_channel_name(request: &laravel::http::Request) -> Result<Option<String>, ()> {
+    let Some(bytes) = request.content() else {
+        // `request.load_input().await` was already called; `content()` is `None` only for
+        // `multipart/form-data`, which Reverb/Pusher auth never uses — fail closed!
+        return Err(());
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
+        return match map.get("channel_name") {
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(()),
+            None => Ok(None),
+        };
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let mut found: Option<String> = None;
+        for pair in text.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && percent_decode(k) == "channel_name"
+            {
+                let decoded = percent_decode(v);
+                if let Some(ref prev) = found
+                    && prev != &decoded
+                {
+                    return Err(());
+                }
+                found = Some(decoded);
+            }
+        }
+        return Ok(found);
+    }
+    Err(())
+}
+
+fn broadcast_runtime_policy() -> (String, bool, Vec<String>) {
+    if Context::current().is_some()
+        && let Some(handles) = laravel::config().get::<TenantedRuntimeHandles>()
+    {
+        return (
+            handles.context_key.clone(),
+            handles.allow_unscoped_broadcast_channels,
+            handles.allowed_unscoped_broadcast_channels.clone(),
+        );
+    }
+    if let Some(mgr) = crate::global_manager() {
+        return (
+            mgr.config.context_key.clone(),
+            mgr.config.allow_unscoped_broadcast_channels,
+            mgr.config.allowed_unscoped_broadcast_channels.clone(),
+        );
+    }
+    ("tenant".into(), false, Vec::new())
+}
+
+/// Middleware automatically registered by [`crate::TenantedServiceProvider`] that enforces
+/// fail-closed tenant channel scoping on `POST /broadcasting/auth` AND rewrites presence
+/// `channel_data.user_id` to `"{tenant}:{raw_user_id}"` (re-signing the Reverb auth grant).
 ///
-/// Zero overhead on non-broadcasting requests: inspects one hidden context marker only after
-/// `next.run(request).await` returns.
+/// On `POST /broadcasting/auth` (both `application/x-www-form-urlencoded` and `application/json`):
+/// - Rejects any channel exceeding Reverb's 164-byte wire limit or invalid charset with `403`.
+/// - Unless explicitly allowlisted via `.allow_unscoped_broadcast_channel(...)` or
+///   `.allow_unscoped_broadcast_channels()`, fails closed with `403 Forbidden` if no active tenant
+///   is resolved OR if `channel_name` does not start with one of the active tenant's exact
+///   prefixes (`private-tenant.{id}.`, `presence-tenant.{id}.`, `private-cache-tenant.{id}.`,
+///   `presence-cache-tenant.{id}.`).
+///
+/// Zero body-loading overhead on non-broadcasting requests.
 #[derive(Debug, Clone, Default)]
 pub struct TenantedBroadcastMiddleware;
 
 impl laravel::http::Middleware for TenantedBroadcastMiddleware {
     async fn handle(
         &self,
-        request: laravel::http::Request,
+        mut request: laravel::http::Request,
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
+        if *request.method() == laravel::axum::http::Method::POST
+            && is_broadcast_auth_path(request.path())
+        {
+            request.load_input().await?;
+            let channel_name = match extract_requested_channel_name(&request) {
+                Ok(opt) => opt,
+                Err(()) => return Err(laravel::abort(403)),
+            };
+
+            if let Some(channel_name) = channel_name {
+                if !validate_wire_channel_name(&channel_name) {
+                    return Err(laravel::abort(403));
+                }
+
+                let (ctx_key, allow_all_unscoped, allowlist) = broadcast_runtime_policy();
+                let is_allowlisted = allow_all_unscoped
+                    || allowlist
+                        .iter()
+                        .any(|pat| matches_unscoped_channel_pattern(pat, &channel_name));
+
+                if !is_allowlisted {
+                    let active = active_tenant_checked(&ctx_key)
+                        .map_err(|_| laravel::abort(403))?
+                        .ok_or_else(|| laravel::abort(403))?;
+                    let tid = sanitize_tenant_id(&active).map_err(|_| laravel::abort(403))?;
+                    if !channel_matches_active_tenant(&channel_name, &tid) {
+                        return Err(laravel::abort(403));
+                    }
+                }
+            }
+        }
+
         let response = next.run(request).await;
 
         if Context::current().is_none() {
