@@ -4,7 +4,8 @@
 //! Every tenant resolver (`subdomain`, `header`, `custom` / `resolve_tenant`, `from_env`, and
 //! `session`) **fails closed** with [`TenantedError::MissingTenantAuthorizer`] (`500`) until you
 //! either:
-//! - configure `.authorize_tenant(...)` (runs on the central/landlord connection BEFORE opening
+//! - configure `.authorize_policy(TenantPolicy::access)` (native `laravel::auth::#[policy]`
+//!   method) or `.authorize_tenant(...)` (runs on the central/landlord connection BEFORE opening
 //!   the target tenant's database, on every request — including session-resolved ones, so a
 //!   revoked membership takes effect on the next request),
 //! - explicitly opt in to unauthenticated/public multi-tenant access with `.allow_public_tenants()`,
@@ -221,6 +222,54 @@ where
     }
 }
 
+struct PolicyTenantAuthorizer<A, U, M> {
+    ability: A,
+    _marker: PhantomData<fn(&U, M)>,
+}
+
+impl<A, U, M> TenantAuthorizer for PolicyTenantAuthorizer<A, U, M>
+where
+    U: laravel::auth::Authenticatable,
+    M: 'static,
+    A: for<'a> laravel::auth::Ability<U, &'a str, M> + 'static,
+{
+    fn authorize<'a>(
+        &'a self,
+        request: &'a laravel::http::Request,
+        tenant: &'a str,
+    ) -> TenantAuthFuture<'a> {
+        let ability = self.ability;
+        Box::pin(async move {
+            let allowed = request.can(ability, tenant).await?;
+            Ok(if allowed {
+                TenantAuthDecision::Allow
+            } else {
+                TenantAuthDecision::Deny
+            })
+        })
+    }
+}
+
+/// Build a [`TenantAuthorizer`] from any native `laravel::auth::#[policy]` method taking
+/// `(&User, &str)` or `(Option<&User>, &str)` (sync or async, returning `bool`,
+/// `laravel::auth::Access`, or `laravel::Result` of either).
+///
+/// Calls `request.can(ability, tenant)` on the central/landlord connection BEFORE opening the
+/// target tenant's database. A denied decision (`Ok(false)`, including guests on a `(&User, &str)`
+/// policy and any `Access::deny*` variant) maps to [`TenantAuthDecision::Deny`] (`404 Not Found`,
+/// anti-enumeration).
+pub fn policy_authorizer<U, M, A>(ability: A) -> Arc<dyn TenantAuthorizer>
+where
+    U: laravel::auth::Authenticatable,
+    M: 'static,
+    A: for<'a> laravel::auth::Ability<U, &'a str, M> + 'static,
+{
+    Arc::new(PolicyTenantAuthorizer {
+        ability,
+        _marker: PhantomData,
+    })
+}
+
 /// Shared tenant authorization policy stored on [`crate::TenantManager`] so HTTP middleware,
 /// WebSocket/Reverb broadcast channel auth (`POST /broadcasting/auth`), and SSE endpoints all
 /// enforce the exact same authorizer and fail-closed rules.
@@ -401,6 +450,32 @@ impl ResolveTenantMiddleware {
     /// Runs for every resolver, including [`from_session`](Self::from_session).
     pub fn authorize_tenant<M>(mut self, authorizer: impl IntoTenantAuthorizer<M>) -> Self {
         self.authorizer = Some(authorizer.into_tenant_authorizer());
+        self
+    }
+
+    /// Register a native `laravel::auth::#[policy]` method as the middleware-level tenant
+    /// authorizer, executing `request.can(ability, tenant)` on the central/landlord connection
+    /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database.
+    ///
+    /// Accepts any sync or async `#[policy]` method taking `(&User, &str)` or `(Option<&User>, &str)`
+    /// and returning `bool`, [`laravel::auth::Access`], or a `laravel::Result` of either — with
+    /// zero turbofish at the call site:
+    ///
+    /// ```rust,ignore
+    /// ResolveTenantMiddleware::with_subdomain("myapp.com")
+    ///     .authorize_policy(TenantPolicy::access)
+    /// ```
+    ///
+    /// A denied decision (`Ok(false)`, including guests on a `(&User, &str)` policy and any
+    /// `Access::deny*` variant) maps to [`TenantAuthDecision::Deny`] (`404 Not Found`,
+    /// indistinguishable from a missing tenant) BEFORE opening the tenant DB.
+    pub fn authorize_policy<U, M, A>(mut self, ability: A) -> Self
+    where
+        U: laravel::auth::Authenticatable,
+        M: 'static,
+        A: for<'a> laravel::auth::Ability<U, &'a str, M> + 'static,
+    {
+        self.authorizer = Some(policy_authorizer(ability));
         self
     }
 

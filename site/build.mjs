@@ -13,7 +13,7 @@ const root = join(here, '..');
 const dist = join(here, 'dist');
 
 const SITE = 'https://tenanted.dev';
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 const LINKS = {
   demo: 'https://demo.tenanted.dev/login',
   github: 'https://github.com/cole-robertson/laravel-tenanted',
@@ -293,7 +293,7 @@ const pick = (needle) => {
   if (!b) throw new Error(`README snippet containing ${needle} not found — landing code must come from README`);
   return dedent(b);
 };
-const SNIP_MAIN = pick('.with_tenancy()\n');
+const SNIP_MAIN = pick('.with_tenancy_policy(TenantPolicy::access)');
 const SNIP_USING = pick('.with_tenancy_using(|t|');
 const SNIP_MODEL = pick('async fn show_invoice');
 const SNIP_CENTRAL = pick('connection = "central"');
@@ -301,7 +301,7 @@ const SNIP_CENTRAL = pick('connection = "central"');
 function landing() {
   const desc = 'Structural multi-tenancy by default for Laravel for Rust — every customer gets an isolated database, with vanilla laravel-rust models and fail-closed safety.';
   const tabs = [
-    { id: 'one-line', label: '.with_tenancy()', file: 'src/main.rs', code: SNIP_MAIN },
+    { id: 'one-line', label: '.with_tenancy_policy(…)', file: 'src/main.rs', code: SNIP_MAIN },
     { id: 'using', label: '.with_tenancy_using(…)', file: 'src/main.rs', code: SNIP_USING },
     { id: 'model', label: '#[model]', file: 'src/http/invoices.rs', code: SNIP_MODEL },
   ];
@@ -341,7 +341,7 @@ ${topbar({ active: 'home' })}
     <div class="wrap showcase-grid">
       <div class="showcase-copy">
         <h2>One line to turn it on.<br>Zero lines in your models.</h2>
-        <p><code>.with_tenancy()</code> wires the resolver, <code>TrustHosts</code>, the fail-closed database guard, a tenant-prefixed cache store, and five <code>tenant:*</code> Artisan commands. Your controllers, models and Route Model Binding stay exactly as <code>laravel-rust</code> wrote them.</p>
+        <p><code>.with_tenancy_policy(TenantPolicy::access)</code> wires the resolver, <code>TrustHosts</code>, native <code>#[policy]</code> tenant authorization, the fail-closed database guard, a tenant-prefixed cache store, and five <code>tenant:*</code> Artisan commands. Your controllers, models and Route Model Binding stay exactly as <code>laravel-rust</code> wrote them.</p>
         <ul class="checks">
           <li>Subdomain, header, signed-session, or custom resolution</li>
           <li><code>Tenant</code> and <code>Option&lt;Tenant&gt;</code> extractors</li>

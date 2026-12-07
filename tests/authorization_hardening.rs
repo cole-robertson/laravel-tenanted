@@ -739,3 +739,474 @@ fn cookies(headers: &laravel::axum::http::HeaderMap) -> String {
         .collect::<Vec<_>>()
         .join("; ")
 }
+
+#[derive(Clone, laravel::auth::Authenticatable)]
+struct PolicyUser {
+    id: i64,
+    allowed_tenant: String,
+    is_admin: bool,
+    password: Option<laravel::hash::PasswordHash>,
+    remember_token: Option<laravel::auth::RememberToken>,
+}
+
+impl PolicyUser {
+    fn new(id: i64, allowed_tenant: &str, is_admin: bool) -> Self {
+        Self {
+            id,
+            allowed_tenant: allowed_tenant.to_owned(),
+            is_admin,
+            password: None,
+            remember_token: None,
+        }
+    }
+}
+
+struct PolicyUsers;
+
+impl laravel::auth::UserProvider for PolicyUsers {
+    type User = PolicyUser;
+
+    async fn find(&self, id: &i64) -> laravel::Result<Option<PolicyUser>> {
+        Ok(match *id {
+            1 => Some(PolicyUser::new(1, "acme", false)),
+            2 => Some(PolicyUser::new(2, "beta", false)),
+            99 => Some(PolicyUser::new(99, "", true)),
+            _ => None,
+        })
+    }
+
+    async fn find_for_login(&self, _login: &str) -> laravel::Result<Option<PolicyUser>> {
+        Ok(None)
+    }
+
+    async fn update_password(
+        &self,
+        _user: &PolicyUser,
+        _password: &laravel::hash::PasswordHash,
+    ) -> laravel::Result<()> {
+        Ok(())
+    }
+
+    async fn update_remember_token(
+        &self,
+        _user: &PolicyUser,
+        _token: &str,
+    ) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
+struct PolicyUsersProvider;
+
+impl laravel::foundation::ServiceProvider for PolicyUsersProvider {
+    fn register(&self, app: &mut laravel::container::Registrar) {
+        app.singleton(|_| async { Ok(PolicyUsers) });
+    }
+}
+
+struct TenantPolicy;
+
+#[laravel::auth::policy]
+impl TenantPolicy {
+    fn before(user: &PolicyUser) -> Option<bool> {
+        user.is_admin.then_some(true)
+    }
+
+    pub fn access(user: &PolicyUser, tenant: &str) -> bool {
+        user.allowed_tenant == tenant
+    }
+
+    pub async fn access_async(user: &PolicyUser, tenant: &str) -> bool {
+        tokio::task::yield_now().await;
+        user.allowed_tenant == tenant
+    }
+
+    pub async fn access_async_result(user: &PolicyUser, tenant: &str) -> laravel::Result<bool> {
+        // Must execute outside any tenant scope (on the central/landlord connection).
+        assert_eq!(laravel_tenanted::current(), None);
+        tokio::task::yield_now().await;
+        Ok(user.allowed_tenant == tenant)
+    }
+
+    pub fn access_deny_with_403(user: &PolicyUser, tenant: &str) -> laravel::auth::Access {
+        if user.allowed_tenant == tenant {
+            laravel::auth::Access::allow()
+        } else {
+            // Even if a policy explicitly returns 403, tenant middleware maps any denial to 404
+            // (anti-enumeration) before opening the tenant DB!
+            laravel::auth::Access::deny_with_status(403)
+        }
+    }
+
+    pub fn access_guest_sync(user: Option<&PolicyUser>, tenant: &str) -> bool {
+        tenant == "public-demo" || user.is_some_and(|u| u.allowed_tenant == tenant)
+    }
+
+    pub async fn access_guest_async_result(
+        user: Option<&PolicyUser>,
+        tenant: &str,
+    ) -> laravel::Result<bool> {
+        tokio::task::yield_now().await;
+        Ok(tenant == "public-demo" || user.is_some_and(|u| u.allowed_tenant == tenant))
+    }
+}
+
+#[tokio::test]
+async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_enumeration() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits = Arc::clone(&hits);
+
+    // Zero-config 1-line `.with_tenancy_policy(TenantPolicy::access)` in APP_ENV=production with
+    // ONLY `APP_URL=https://app.example.com` (NO `TENANT_BASE_DOMAIN` set!).
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_URL", "https://app.example.com"),
+            ("TENANT_DATABASE_URL", tpl.as_str()),
+            ("TENANT_AUTO_CREATE", "true"),
+        ]))
+        .with_config(|cfg, _| cfg.app.key = Some(APP_KEY.into()))
+        .with_providers(|p| {
+            p.add(PolicyUsersProvider);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<PolicyUsers>();
+        })
+        .with_tenancy_policy(TenantPolicy::access)
+        .with_routing(move |routing, _| {
+            let hits = Arc::clone(&route_hits);
+            routing.web(move |r| {
+                r.get("/csrf", |session: laravel::session::Session| async move {
+                    Json(serde_json::json!({ "token": session.token() }))
+                });
+                r.post("/session-login", |auth: laravel::auth::Auth<PolicyUser>| async move {
+                    auth.login(&PolicyUser::new(1, "acme", false)).await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({ "ok": true })))
+                });
+                r.get("/whoami", move |tenant: Tenant| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        // Execute a real query against the active tenant's DB so we prove the DB
+                        // is opened ONLY after policy authorization succeeds.
+                        let conn = laravel_tenanted::connection().await?;
+                        let _ = conn.table("sqlite_master").count().await?;
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({ "tenant": tenant })))
+                    }
+                });
+            });
+        })
+        .create();
+
+    app.boot()
+        .await
+        .expect("with_tenancy_policy must boot cleanly in APP_ENV=production with APP_URL");
+
+    let alice = PolicyUser::new(1, "acme", false);
+    let bob = PolicyUser::new(2, "beta", false);
+    let admin = PolicyUser::new(99, "", true);
+
+    // 1. Guest request -> 404 without hitting handler or opening tenant DB.
+    app.get("/whoami")
+        .header("host", "acme.app.example.com")
+        .header("accept", "application/json")
+        .await
+        .assert_status(404);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(
+        !temp.tenant_db_path("acme").exists(),
+        "guest request must never open/create tenant DB"
+    );
+
+    // 2. Authenticated unauthorized user -> 404 without hitting handler or opening tenant DB.
+    app.get("/whoami")
+        .header("host", "acme.app.example.com")
+        .header("accept", "application/json")
+        .acting_as(&bob)
+        .await
+        .assert_status(404);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(
+        !temp.tenant_db_path("acme").exists(),
+        "unauthorized user must never open/create tenant DB"
+    );
+
+    // 3. Authenticated authorized user -> 200 and enters tenant DB.
+    app.get("/whoami")
+        .header("host", "acme.app.example.com")
+        .header("accept", "application/json")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(
+        temp.tenant_db_path("acme").exists(),
+        "authorized user should open tenant DB"
+    );
+
+    // 4. Policy `before` super-admin hook works transparently too.
+    app.get("/whoami")
+        .header("host", "gamma.app.example.com")
+        .header("accept", "application/json")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "gamma");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(temp.tenant_db_path("gamma").exists());
+
+    // 5. Real cookie-backed session login (no `.acting_as`) works because `with_tenancy_policy`
+    //    runs after `StartSession` on the `web` middleware group!
+    let csrf = app
+        .get("/csrf")
+        .header("host", "app.example.com")
+        .header("accept", "application/json")
+        .await;
+    csrf.assert_ok();
+    let token = csrf.json()["token"].as_str().unwrap().to_owned();
+    let cookie0 = cookies(csrf.headers());
+    let login_res = app
+        .post("/session-login")
+        .header("host", "app.example.com")
+        .header("cookie", &cookie0)
+        .header("x-csrf-token", &token)
+        .header("accept", "application/json")
+        .await;
+    login_res.assert_ok();
+    let cookie1 = cookies(login_res.headers());
+    let session_cookie = if cookie1.is_empty() { cookie0 } else { cookie1 };
+
+    app.get("/whoami")
+        .header("host", "acme.app.example.com")
+        .header("cookie", &session_cookie)
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // Same logged-in session user hitting an unauthorized tenant gets 404 without opening DB.
+    app.get("/whoami")
+        .header("host", "secret.app.example.com")
+        .header("cookie", &session_cookie)
+        .header("accept", "application/json")
+        .await
+        .assert_status(404);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert!(!temp.tenant_db_path("secret").exists());
+}
+
+#[tokio::test]
+async fn authorize_policy_supports_sync_async_result_access_and_guest_policies_without_turbofish() {
+    let alice = PolicyUser::new(1, "acme", false);
+    let bob = PolicyUser::new(2, "beta", false);
+
+    // Exercise `ResolveTenantMiddleware::authorize_policy` directly (compile + runtime check, zero turbofish).
+    let _mw_sync = ResolveTenantMiddleware::with_header("x-tenant-id")
+        .authorize_policy(TenantPolicy::access);
+    let _mw_async = ResolveTenantMiddleware::with_header("x-tenant-id")
+        .authorize_policy(TenantPolicy::access_async);
+    let _mw_result = ResolveTenantMiddleware::with_header("x-tenant-id")
+        .authorize_policy(TenantPolicy::access_async_result);
+    let _mw_guest = ResolveTenantMiddleware::with_header("x-tenant-id")
+        .authorize_policy(TenantPolicy::access_guest_async_result);
+
+    // Helper to build a `with_tenancy_using` app with any policy configured via `t.authorize_policy(...)`.
+    async fn run_standard_checks(
+        configure: impl FnOnce(&mut laravel_tenanted::TenancyBuilder) + Send + 'static,
+        alice: &PolicyUser,
+        bob: &PolicyUser,
+        expect_guest_public_demo_allowed: bool,
+    ) {
+        let temp = TempTenants::new();
+        let tpl = temp.config().url_template;
+        let configure = Mutex::new(Some(configure));
+        let app = laravel::Application::configure()
+            .replace_env(Env::from_iter([("APP_ENV", "production")]))
+            .with_config(|cfg, _| cfg.app.key = Some(APP_KEY.into()))
+            .with_providers(|p| {
+                p.add(PolicyUsersProvider);
+            })
+            .with_auth(|auth, _| {
+                auth.session::<PolicyUsers>();
+            })
+            .with_tenancy_using(move |t| {
+                t.database(tpl.clone())
+                    .header("x-tenant-id")
+                    .auto_create(true)
+                    .create_table("notes", |table| {
+                        table.id();
+                        table.string("title");
+                    });
+                if let Some(f) = configure.lock().unwrap().take() {
+                    f(t);
+                }
+            })
+            .with_routing(|routing, _| {
+                routing.web(|r| {
+                    r.get("/notes", |tenant: Tenant| async move {
+                        let note = create!(Note {
+                            title: format!("note-in-{tenant}"),
+                        })
+                        .await?;
+                        Ok::<_, laravel::Error>(Json(note))
+                    });
+                });
+            })
+            .create();
+
+        app.boot().await.expect("must boot in production");
+
+        // Guest on "acme" -> 404 without opening DB.
+        app.get("/notes")
+            .header("x-tenant-id", "acme")
+            .header("accept", "application/json")
+            .await
+            .assert_status(404);
+        assert!(!temp.tenant_db_path("acme").exists());
+
+        // Unauthorized user (bob) on "acme" -> 404 without opening DB.
+        app.get("/notes")
+            .header("x-tenant-id", "acme")
+            .header("accept", "application/json")
+            .acting_as(bob)
+            .await
+            .assert_status(404);
+        assert!(!temp.tenant_db_path("acme").exists());
+
+        // Authorized user (alice) on "acme" -> 200 and writes to tenant DB.
+        app.get("/notes")
+            .header("x-tenant-id", "acme")
+            .header("accept", "application/json")
+            .acting_as(alice)
+            .await
+            .assert_ok()
+            .assert_json_path("title", "note-in-acme");
+        assert!(temp.tenant_db_path("acme").exists());
+
+        // Guest on "public-demo": allowed iff the policy accepts `Option<&PolicyUser>`.
+        let guest_public = app
+            .get("/notes")
+            .header("x-tenant-id", "public-demo")
+            .header("accept", "application/json")
+            .await;
+        if expect_guest_public_demo_allowed {
+            guest_public
+                .assert_ok()
+                .assert_json_path("title", "note-in-public-demo");
+            assert!(temp.tenant_db_path("public-demo").exists());
+        } else {
+            guest_public.assert_status(404);
+            assert!(!temp.tenant_db_path("public-demo").exists());
+        }
+    }
+
+    // 1. Sync `(&PolicyUser, &str) -> bool`
+    run_standard_checks(
+        |t| {
+            t.authorize_policy(TenantPolicy::access);
+        },
+        &alice,
+        &bob,
+        false,
+    )
+    .await;
+
+    // 2. Async `(&PolicyUser, &str) -> bool`
+    run_standard_checks(
+        |t| {
+            t.authorize_policy(TenantPolicy::access_async);
+        },
+        &alice,
+        &bob,
+        false,
+    )
+    .await;
+
+    // 3. Async `(&PolicyUser, &str) -> laravel::Result<bool>`
+    run_standard_checks(
+        |t| {
+            t.authorize_policy(TenantPolicy::access_async_result);
+        },
+        &alice,
+        &bob,
+        false,
+    )
+    .await;
+
+    // 4. Sync `(&PolicyUser, &str) -> laravel::auth::Access` returning `deny_with_status(403)`
+    //    (still maps to 404 anti-enumeration!)
+    run_standard_checks(
+        |t| {
+            t.authorize_policy(TenantPolicy::access_deny_with_403);
+        },
+        &alice,
+        &bob,
+        false,
+    )
+    .await;
+
+    // 5. Sync `(Option<&PolicyUser>, &str) -> bool`
+    run_standard_checks(
+        |t| {
+            t.authorize_policy(TenantPolicy::access_guest_sync);
+        },
+        &alice,
+        &bob,
+        true,
+    )
+    .await;
+
+    // 6. Async `(Option<&PolicyUser>, &str) -> laravel::Result<bool>`
+    run_standard_checks(
+        |t| {
+            t.authorize_policy(TenantPolicy::access_guest_async_result);
+        },
+        &alice,
+        &bob,
+        true,
+    )
+    .await;
+
+    // 7. Plain `TenantedServiceProvider::authorize_policy` boots in production with zero turbofish.
+    let temp = TempTenants::new();
+    let cfg = temp.config().auto_create(true);
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "production")]))
+        .with_config(|c, _| c.app.key = Some(APP_KEY.into()))
+        .with_providers(move |p| {
+            p.add(PolicyUsersProvider);
+            p.add(
+                TenantedServiceProvider::new(cfg.clone())
+                    .resolve_from_header("x-tenant-id")
+                    .authorize_policy(TenantPolicy::access_async_result),
+            );
+        })
+        .with_auth(|auth, _| {
+            auth.session::<PolicyUsers>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|r| {
+                r.get("/whoami", |tenant: Tenant| async move {
+                    Json(serde_json::json!({ "tenant": tenant }))
+                });
+            });
+        })
+        .create();
+    app.boot().await.expect("provider with authorize_policy boots");
+    app.get("/whoami")
+        .header("x-tenant-id", "acme")
+        .header("accept", "application/json")
+        .await
+        .assert_status(404);
+    app.get("/whoami")
+        .header("x-tenant-id", "acme")
+        .header("accept", "application/json")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+}

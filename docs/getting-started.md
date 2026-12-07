@@ -76,18 +76,33 @@ laravel-tenanted = { version = "0.4", default-features = false, features = ["pos
 
 ### 2. Enable Tenancy in 1 Line
 
-Import `WithTenancy` and call `.with_tenancy()` right on `laravel::Application::configure()` — the exact same fluent style as `.with_routing(...)` and `.with_middleware(...)`:
+Import `WithTenancy` and pass a native `#[laravel::auth::policy]` method to `.with_tenancy_policy(TenantPolicy::access)` right on `laravel::Application::configure()` — the exact same fluent style as `.with_routing(...)` and `.with_middleware(...)`:
 
 ```rust
+use laravel::auth::policy;
 use laravel_tenanted::WithTenancy;
 
+pub struct TenantPolicy;
+
+#[policy]
+impl TenantPolicy {
+    pub async fn access(user: &User, tenant: &str) -> laravel::Result<bool> {
+        Membership::query()
+            .filter(Membership::user_id.eq(user.id))
+            .filter(Membership::tenant_slug.eq(tenant))
+            .exists()
+            .await
+    }
+}
+
 laravel::Application::configure()
-    .with_tenancy()
+    .with_auth(|auth, _| { auth.session::<laravel::model::Users<User>>(); })
+    .with_tenancy_policy(TenantPolicy::access)
     .with_routing(...)
     .run()
 ```
 
-Or customize your subdomain / session resolver and tenant tables inline with `.with_tenancy_using(|t| ...)`:
+Or customize your subdomain / session resolver and tenant tables inline with `.with_tenancy_using(|t| ...)` (or `.with_tenancy()` for zero-config local dev):
 
 ```rust
 use laravel_tenanted::WithTenancy;
@@ -97,9 +112,7 @@ laravel::Application::configure()
         t.subdomain("myapp.com")
             .auto_create(false) // reject unknown tenants with 404
             // Required in production: who may enter `tenant`? (denials are 404 too)
-            .authorize_tenant(async |req: &laravel::http::Request, tenant: &str| {
-                is_member(req, tenant).await
-            })
+            .authorize_policy(TenantPolicy::access) // or .authorize_tenant(async |req, tenant| { ... })
             .create_table("invoices", |table| {
                 table.id();
                 table.string("label").unique();
@@ -110,10 +123,10 @@ laravel::Application::configure()
     .run()
 ```
 
-With `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automatically wires:
+With `.with_tenancy_policy(...)` / `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automatically wires:
 - **Database template & pool limits** from env vars (defaulting to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, `max_open_tenants = 64`, `max_connections_per_tenant = 4`)
 - **Fail-closed mode (`require_tenant`)** enabled by default so accidental queries outside a tenant scope fail loudly instead of leaking data
-- **Fail-closed tenant authorization** — without `.authorize_tenant(...)` (or an explicit `.allow_public_tenants()`), the app refuses to boot with `APP_ENV=production` (laravel-rust's default) and refuses tenant requests with `500` elsewhere, so the 1-line `.with_tenancy()` above is for local development
+- **Fail-closed tenant authorization** — `.with_tenancy_policy(TenantPolicy::access)` / `.authorize_policy(...)` runs `req.can(ability, tenant)` on the central DB before opening the tenant DB and automatically attaches `ResolveTenantMiddleware` to both `web` (after `StartSession`) and `api` middleware groups so it boots cleanly in `APP_ENV=production`. Without `.authorize_policy(...)` / `.authorize_tenant(...)` (or an explicit `.allow_public_tenants()`), the app refuses to boot with `APP_ENV=production` (laravel-rust's default) and refuses tenant requests with `500` elsewhere.
 - **`ResolveTenantMiddleware` + `TrustHosts`** auto-configured from `TENANT_BASE_DOMAIN` / `APP_URL` (ignoring `www`, `api`, `admin`), strictly subdomain-only by default so untrusted `X-Tenant-ID` headers on apex/ignored subdomains are ignored (call `.with_header_fallback("x-tenant-id")` or set `TENANT_HEADER=x-tenant-id` to opt in)
 - **Tenant-isolated `"tenanted"` cache store** registered and set as the default cache store (opt out with `.keep_default_cache()` or `.without_tenanted_cache()`)
 - **All 5 `tenant:*` Artisan commands** (`tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, `tenant:delete`)

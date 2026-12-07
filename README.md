@@ -18,7 +18,7 @@ Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) a
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
 - **Fail-closed by default (DB, HTTP, and WebSockets)** — `.with_tenancy()` enables fail-closed DB isolation (`require_tenant`) AND fail-closed HTTP tenant authorization: until you configure `.authorize_tenant(...)` (or explicitly opt out with `.allow_public_tenants()` / `.trust_signed_session()`), the app refuses to boot with `APP_ENV=production` (laravel-rust's default) and refuses every tenant request elsewhere — so an unauthorized request never opens another customer's database.
 - **Storage-agnostic** — works with **local SQLite** (default), **PostgreSQL**, **MySQL**, or **S3/R2-backed SQLite (LiteBucket)** by changing a single URL template.
-- **Full-stack tenant isolation** — HTTP subdomain/header/custom/signed-session resolution with middleware-level `.authorize_tenant(...)`, `.on_web_and_api_middleware()` covering both web & `/api/...` groups, `Tenant` & `Option<Tenant>` extractors, fail-closed tenant-prefixed broadcasting & WebSocket channels (`laravel_tenanted::broadcast` + `TenantedChannelsExt`), automatic `laravel::context` propagation to queued jobs & logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()`), transactional schema migrations, in-flight-pinned LRU pool eviction, reusable `TenantIsolationAudit` test harness, lifecycle events, and 5 native Artisan commands.
+- **Full-stack tenant isolation** — HTTP subdomain/header/custom/signed-session resolution with 1-line native `#[laravel::auth::policy]` authorization (`.with_tenancy_policy(TenantPolicy::access)` / `.authorize_policy(...)`) and custom `.authorize_tenant(...)` hooks, `.on_web_and_api_middleware()` covering both web & `/api/...` groups, `Tenant` & `Option<Tenant>` extractors, fail-closed tenant-prefixed broadcasting & WebSocket channels (`laravel_tenanted::broadcast` + `TenantedChannelsExt`), automatic `laravel::context` propagation to queued jobs & logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()`), transactional schema migrations, in-flight-pinned LRU pool eviction, reusable `TenantIsolationAudit` test harness, lifecycle events, and 5 native Artisan commands.
 
 ---
 
@@ -44,19 +44,34 @@ Requires `laravel-rust` `0.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV)
 
 ## Quick Start
 
-### 1. Enable Tenancy in 1 Line
+### 1. Enable Production-Ready Tenancy in 1 Line
 
-Import `laravel_tenanted::WithTenancy` and call `.with_tenancy()` on `Application::configure()` (fine for local development; production also needs `.authorize_tenant(...)` — see below):
+Import `laravel_tenanted::WithTenancy` and pass a native `#[laravel::auth::policy]` method directly to `.with_tenancy_policy(TenantPolicy::access)` on `Application::configure()` (infers subdomains from `TENANT_BASE_DOMAIN` / `APP_URL`, runs `req.can(TenantPolicy::access, tenant)` on the central DB before opening the tenant DB, and attaches to `web` + `api` middleware automatically — or call `.with_tenancy()` for local dev):
 
 ```rust
 use std::process::ExitCode;
+use laravel::auth::policy;
 use laravel_tenanted::WithTenancy;
+
+pub struct TenantPolicy;
+
+#[policy]
+impl TenantPolicy {
+    pub async fn access(user: &User, tenant: &str) -> laravel::Result<bool> {
+        Membership::query()
+            .filter(Membership::user_id.eq(user.id))
+            .filter(Membership::tenant_slug.eq(tenant))
+            .exists()
+            .await
+    }
+}
 
 fn main() -> ExitCode {
     laravel::Application::configure()
-        .with_tenancy()
+        .with_auth(|auth, _| { auth.session::<laravel::model::Users<User>>(); })
+        .with_tenancy_policy(TenantPolicy::access)
         .with_routing(|routing, _| {
-            routing.routes(|route| {
+            routing.web(|route| {
                 route.get("/invoices", list_invoices);
                 route.get("/invoices/{invoice}", show_invoice);
             });
@@ -65,24 +80,13 @@ fn main() -> ExitCode {
 }
 ```
 
-Need to declare a subdomain + middleware-level tenant authorizer, signed-session resolver, or tenant tables in Rust? Swap `.with_tenancy()` for `.with_tenancy_using(|t| ...)`:
+Need to customize the subdomain, signed-session resolver, or tenant tables inline? Use `.with_tenancy_using(|t| ...)` with `.authorize_policy(TenantPolicy::access)` (or a custom `.authorize_tenant(...)` closure):
 
 ```rust
 .with_tenancy_using(|t| {
     t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
         .central_connection("central")
-        .authorize_tenant(async |req: &laravel::http::Request, tenant: &str| {
-            // Runs on the central DB BEFORE opening the target tenant's DB!
-            let Some(user_id) = req.session().ok().and_then(|s| s.get::<i64>("user_id")) else {
-                return Ok(false); // 404, same as a missing tenant (target DB never opened)
-            };
-            Membership::query()
-                .filter(Membership::user_id.eq(user_id))
-                .filter(Membership::tenant_slug.eq(tenant))
-                .exists()
-                .await
-        })
-        .on_web_and_api_middleware()
+        .authorize_policy(TenantPolicy::access) // runs on central DB before opening tenant DB
         .create_table("invoices", |table| {
             table.id();
             table.string("label").unique();
@@ -91,7 +95,7 @@ Need to declare a subdomain + middleware-level tenant authorizer, signed-session
 })
 ```
 
-> **`.authorize_tenant(...)` is required.** The tenant comes from the request (subdomain, header, path, or a session value the user picked), so something has to check that this request may enter it. Without `.authorize_tenant(...)` — or an explicit opt-out: `.allow_public_tenants()` for intentionally public tenants, `.trust_signed_session()` to skip the per-request re-check for `.session(...)` — `TenantedServiceProvider` **refuses to boot when `APP_ENV=production`** (laravel-rust's default when `APP_ENV` is unset). In other environments it logs a warning and refuses each tenant request with `500 MissingTenantAuthorizer`. The authorizer runs on every request, session-resolved ones included, so revoking a membership takes effect on the user's next request. A denied request gets `404`, identical to a tenant that does not exist.
+> **Tenant authorization is required.** The tenant comes from the request (subdomain, header, path, or a session value the user picked), so something has to check that this request may enter it. Without `.with_tenancy_policy(...)` / `.authorize_policy(...)` / `.authorize_tenant(...)` — or an explicit opt-out: `.allow_public_tenants()` for intentionally public tenants, `.trust_signed_session()` to skip the per-request re-check for `.session(...)` — `TenantedServiceProvider` **refuses to boot when `APP_ENV=production`** (laravel-rust's default when `APP_ENV` is unset). In other environments it logs a warning and refuses each tenant request with `500 MissingTenantAuthorizer`. The authorizer runs on every request, session-resolved ones included, so revoking a membership takes effect on the user's next request. A denied request gets `404`, identical to a tenant that does not exist.
 
 ### 2. Write Completely Normal `laravel-rust` Code
 

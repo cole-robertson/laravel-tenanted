@@ -1,6 +1,6 @@
 # Configuration Reference & Real-World Recipes
 
-Every `laravel-tenanted` setting can be configured **from environment variables** (with zero Rust boilerplate via `.with_tenancy()`) or **fluently in code** via `.with_tenancy_using(|t| { ... })`. Code settings always override env defaults.
+Every `laravel-tenanted` setting can be configured **from environment variables** (with zero Rust boilerplate via `.with_tenancy_policy(TenantPolicy::access)` or `.with_tenancy()`) or **fluently in code** via `.with_tenancy_using(|t| { ... })`. Code settings always override env defaults.
 
 ---
 
@@ -45,6 +45,7 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 | `header` | `t.header("x-tenant-id")` | Resolves tenants from a custom HTTP header. |
 | `session` | `t.session("active_org")` | Resolves tenants from a signed Laravel session key (ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. Pair with `.authorize_tenant(...)`, which re-checks membership on every request, or opt out with `.trust_signed_session()`. |
 | `resolve_tenant` | `t.resolve_tenant(\|req\| ...)` | Custom tenant resolver closure (e.g. path prefix `/t/{tenant}/...`, headers, or host map). Untrusted by default — pair with `.authorize_tenant(...)` or `.allow_public_tenants()`. |
+| `authorize_policy` | `t.authorize_policy(TenantPolicy::access)` | Middleware-level tenant authorizer powered by a native `#[laravel::auth::policy]` method (`(&User, &str)` or `(Option<&User>, &str)`, sync or async, returning `bool`, `Access`, or `laravel::Result` of either — zero turbofish). Runs `request.can(ability, tenant)` on the central/landlord DB BEFORE opening the target tenant's DB, maps denials & guests to `404 Not Found`, and automatically attaches `ResolveTenantMiddleware` to both `web` (after `StartSession`) and `api` middleware groups. Also available as a 1-liner: `Application::configure().with_tenancy_policy(TenantPolicy::access)`. |
 | `authorize_tenant` | `t.authorize_tenant(async \|req: &Request, tenant: &str\| { ... })` | Middleware-level tenant authorizer running on the central/landlord DB AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's DB. Accepts inline async closures, named `async fn`s, or `TenantAuthorizer` structs returning `bool`, `()`, `Option<Response>`, or `TenantAuthDecision`. Also reused automatically by `TenantedChannelsExt` (`POST /broadcasting/auth`) and `laravel_tenanted::authorize_request`. |
 | `allow_public_tenants` | `t.allow_public_tenants()` | Explicitly opts in to allowing tenant resolution without `.authorize_tenant(...)` (for public multi-tenant storefronts, docs, or demos). Without either, the app refuses to boot with `APP_ENV=production` and refuses tenant requests with `500 MissingTenantAuthorizer` elsewhere. |
 | `trust_signed_session` | `t.trust_signed_session()` | `session(...)` only: enter the session's tenant without an authorizer. Revoked memberships keep access until the session changes — prefer `.authorize_tenant(...)`. |

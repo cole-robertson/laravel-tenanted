@@ -3,7 +3,14 @@
 //! ```rust,ignore
 //! use laravel_tenanted::WithTenancy;
 //!
-//! // Zero-config (1 line!): reads env vars / APP_URL inside ServiceProvider::config (after `.env`
+//! // Production-ready in 1 line using a native `#[laravel::auth::policy]` method:
+//! laravel::Application::configure()
+//!     .with_auth(|auth, _| { auth.session::<laravel::model::Users<User>>(); })
+//!     .with_tenancy_policy(TenantPolicy::access)
+//!     .with_routing(...)
+//!     .run();
+//!
+//! // Zero-config (local dev): reads env vars / APP_URL inside ServiceProvider::config (after `.env`
 //! // loads), enables fail-closed `require_tenant()`, hardens Reverb, pins central DB for
 //! // queue/session/cache, registers `ResolveTenantMiddleware` + `TrustHosts`, sets up `"tenanted"`
 //! // cache, and registers all 5 `tenant:*` Artisan commands:
@@ -16,7 +23,7 @@
 //! laravel::Application::configure()
 //!     .with_tenancy_using(|t| {
 //!         t.subdomain("myapp.com")
-//!             .authorize_tenant(|req, tenant| async move { ... })
+//!             .authorize_policy(TenantPolicy::access) // or .authorize_tenant(async |req, tenant| { ... })
 //!             .create_table("invoices", |table| {
 //!                 table.id();
 //!                 table.string("label").unique();
@@ -36,7 +43,9 @@ use laravel::db::schema::Blueprint;
 use laravel::foundation::ApplicationBuilder;
 
 use crate::config::{IntoTenantMigration, MigrationFuture, TenantConfig};
-use crate::middleware::{IntoTenantAuthorizer, ResolveTenantMiddleware, TenantAuthorizer};
+use crate::middleware::{
+    IntoTenantAuthorizer, ResolveTenantMiddleware, TenantAuthorizer, policy_authorizer,
+};
 use crate::provider::{
     EnvFieldOverrides, MiddlewareTarget, TenantedRuntimeHandles, TenantedServiceProvider,
     configure_tenanted_cache, harden_reverb_config, infer_base_domain_from_url,
@@ -224,6 +233,32 @@ impl TenancyBuilder {
     /// refuses to boot in production/staging environments. Denials render `404 Not Found`.
     pub fn authorize_tenant<M>(&mut self, authorizer: impl IntoTenantAuthorizer<M>) -> &mut Self {
         self.authorizer = Some(authorizer.into_tenant_authorizer());
+        self
+    }
+
+    /// Register a native `laravel::auth::#[policy]` method as the middleware-level tenant
+    /// authorizer, executing `request.can(ability, tenant)` on the central/landlord connection
+    /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
+    ///
+    /// Accepts any sync or async `#[policy]` method taking `(&User, &str)` or `(Option<&User>, &str)`
+    /// and returning `bool`, [`laravel::auth::Access`], or a `laravel::Result` of either — with
+    /// zero turbofish at the call site.
+    ///
+    /// Because `laravel::auth` session guards require `StartSession` (in the `web` middleware
+    /// group), calling `.authorize_policy(...)` automatically attaches `ResolveTenantMiddleware`
+    /// to BOTH the `web` and `api` middleware groups (when still on the default global stack) so
+    /// browser sessions and API guards both work out of the box. Denials (including guests on
+    /// `(&User, &str)` policies) render `404 Not Found` without opening the tenant DB.
+    pub fn authorize_policy<U, M, A>(&mut self, ability: A) -> &mut Self
+    where
+        U: laravel::auth::Authenticatable,
+        M: 'static,
+        A: for<'a> laravel::auth::Ability<U, &'a str, M> + 'static,
+    {
+        self.authorizer = Some(policy_authorizer(ability));
+        if self.middleware_target == MiddlewareTarget::Global {
+            self.middleware_target = MiddlewareTarget::WebAndApi;
+        }
         self
     }
 
@@ -663,8 +698,8 @@ impl TenancyBuilder {
     }
 }
 
-/// Extension trait adding `.with_tenancy()` and `.with_tenancy_using(|t| ...)` directly onto
-/// `laravel::Application::configure()`!
+/// Extension trait adding `.with_tenancy()`, `.with_tenancy_policy(...)`, and
+/// `.with_tenancy_using(|t| ...)` directly onto `laravel::Application::configure()`!
 pub trait WithTenancy {
     /// Enable zero-config database-per-tenant support from environment variables & safe defaults:
     /// - Local SQLite (`sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` or `TENANT_DATABASE_URL`)
@@ -676,6 +711,23 @@ pub trait WithTenancy {
     /// - All 5 `tenant:*` Artisan commands registered
     fn with_tenancy(self) -> Self;
 
+    /// Enable production-ready database-per-tenant support in **1 line** using a native
+    /// `laravel::auth::#[policy]` method for tenant authorization!
+    ///
+    /// Equivalent to `.with_tenancy_using(|t| { t.authorize_policy(ability); })`:
+    /// - Infers the subdomain base domain from `TENANT_BASE_DOMAIN` or `APP_URL` (no separate
+    ///   `TENANT_BASE_DOMAIN` needed when `APP_URL=https://app.example.com`)
+    /// - Authorizes every tenant request via `request.can(ability, tenant)` on the central DB
+    ///   BEFORE opening the tenant DB (denials & guests return `404 Not Found`)
+    /// - Attaches `ResolveTenantMiddleware` to BOTH `web` (after `StartSession`) and `api`
+    ///   middleware groups automatically
+    /// - Boots cleanly in `APP_ENV=production`
+    fn with_tenancy_policy<U, M, A>(self, ability: A) -> Self
+    where
+        U: laravel::auth::Authenticatable,
+        M: 'static,
+        A: for<'a> laravel::auth::Ability<U, &'a str, M> + 'static;
+
     /// Enable database-per-tenant support with fluent customization in a closure — exact sibling
     /// of `with_routing`, `with_middleware`, and `with_events`.
     fn with_tenancy_using(self, configure: impl FnOnce(&mut TenancyBuilder)) -> Self;
@@ -684,6 +736,17 @@ pub trait WithTenancy {
 impl WithTenancy for ApplicationBuilder {
     fn with_tenancy(self) -> Self {
         TenancyBuilder::from_env().apply(self)
+    }
+
+    fn with_tenancy_policy<U, M, A>(self, ability: A) -> Self
+    where
+        U: laravel::auth::Authenticatable,
+        M: 'static,
+        A: for<'a> laravel::auth::Ability<U, &'a str, M> + 'static,
+    {
+        let mut builder = TenancyBuilder::from_env();
+        builder.authorize_policy(ability);
+        builder.apply(self)
     }
 
     fn with_tenancy_using(self, configure: impl FnOnce(&mut TenancyBuilder)) -> Self {

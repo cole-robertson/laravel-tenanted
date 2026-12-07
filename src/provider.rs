@@ -25,6 +25,7 @@ use crate::error::{NO_TENANT_CONNECTION, TenantedError};
 use crate::manager::{TenantManager, set_global_manager};
 use crate::middleware::{
     IntoTenantAuthorizer, ResolveTenantMiddleware, TenantAuthPolicy, TenantAuthorizer,
+    policy_authorizer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -244,6 +245,25 @@ impl TenantedServiceProvider {
     /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
     pub fn authorize_tenant<M>(mut self, authorizer: impl IntoTenantAuthorizer<M>) -> Self {
         self.authorizer = Some(authorizer.into_tenant_authorizer());
+        self
+    }
+
+    /// Register a native `laravel::auth::#[policy]` method as the middleware-level tenant
+    /// authorizer (executes `request.can(ability, tenant)` on the central/landlord connection
+    /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool).
+    ///
+    /// Automatically attaches `ResolveTenantMiddleware` to BOTH `web` (after `StartSession`) and
+    /// `api` middleware groups when still on the default global stack.
+    pub fn authorize_policy<U, M, A>(mut self, ability: A) -> Self
+    where
+        U: laravel::auth::Authenticatable,
+        M: 'static,
+        A: for<'a> laravel::auth::Ability<U, &'a str, M> + 'static,
+    {
+        self.authorizer = Some(policy_authorizer(ability));
+        if self.middleware_target == MiddlewareTarget::Global {
+            self.middleware_target = MiddlewareTarget::WebAndApi;
+        }
         self
     }
 
@@ -1002,7 +1022,7 @@ impl ServiceProvider for TenantedServiceProvider {
             }
             tracing::warn!(
                 resolver = %resolver,
-                "laravel-tenanted: ResolveTenantMiddleware has no `.authorize_tenant(...)` (or explicit `.allow_public_tenants()` / `.trust_signed_session()`). Tenant HTTP requests will fail closed with 500 MissingTenantAuthorizer, and the app will refuse to boot in production/staging."
+                "laravel-tenanted: ResolveTenantMiddleware has no `.authorize_policy(...)` / `.authorize_tenant(...)` (or explicit `.allow_public_tenants()` / `.trust_signed_session()`). Tenant HTTP requests will fail closed with 500 MissingTenantAuthorizer, and the app will refuse to boot in production/staging."
             );
         }
 

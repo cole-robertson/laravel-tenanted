@@ -13,13 +13,15 @@
 //!
 //! # Quick Start
 //!
-//! Enable multi-tenancy in **1 line** on `Application::configure()`:
+//! Enable production-ready multi-tenancy in **1 line** on `Application::configure()` using a
+//! native `#[laravel::auth::policy]` method:
 //!
 //! ```rust,ignore
 //! use laravel_tenanted::WithTenancy;
 //!
 //! laravel::Application::configure()
-//!     .with_tenancy()
+//!     .with_auth(|auth, _| { auth.session::<laravel::model::Users<User>>(); })
+//!     .with_tenancy_policy(TenantPolicy::access)
 //!     .with_routing(...)
 //!     .run()
 //! ```
@@ -33,7 +35,7 @@
 //! laravel::Application::configure()
 //!     .with_tenancy_using(|t| {
 //!         t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
-//!             .authorize_tenant(async |req, tenant| { ... })
+//!             .authorize_policy(TenantPolicy::access) // or .authorize_tenant(async |req, tenant| { ... })
 //!             .create_table("invoices", |table| {
 //!                 table.id();
 //!                 table.string("label").unique();
@@ -88,8 +90,8 @@ pub use manager::{TenantManager, active_tenant_checked, global_manager, set_glob
 pub use middleware::{
     IntoTenantAuthorizer, RequestTenantResolver, ResolveTenantMiddleware, TenantAuthDecision,
     TenantAuthFuture, TenantAuthOutcome, TenantAuthPolicy, TenantAuthorizer, TenantAuthorizerFn,
-    TenantResolverTrust, clear_tenant_session, clear_tenant_session_key, switch_tenant_session,
-    switch_tenant_session_key,
+    TenantResolverTrust, clear_tenant_session, clear_tenant_session_key, policy_authorizer,
+    switch_tenant_session, switch_tenant_session_key,
 };
 pub use provider::TenantedServiceProvider;
 pub use queue::{TenantQueueMiddleware, run_in_job_tenant, run_in_job_tenant_existing};
@@ -145,9 +147,9 @@ pub async fn manager() -> laravel::Result<Arc<TenantManager>> {
 }
 
 /// Authorize an HTTP, WebSocket, or SSE `request` to access `tenant` using the application's
-/// configured tenant authorization policy (`.authorize_tenant(...)`, `.allow_public_tenants()`,
-/// or `.session(...)` + `.trust_signed_session()`), executing on the central/landlord connection
-/// BEFORE opening the target tenant's database.
+/// configured tenant authorization policy (`.authorize_policy(...)`, `.authorize_tenant(...)`,
+/// `.allow_public_tenants()`, or `.session(...)` + `.trust_signed_session()`), executing on the
+/// central/landlord connection BEFORE opening the target tenant's database.
 pub async fn authorize_request(
     request: &laravel::http::Request,
     tenant: &str,

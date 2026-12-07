@@ -2,6 +2,14 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.4.2] - 2026-12-07
+
+### Added
+- **First-class native `#[laravel::auth::policy]` tenant authorization**:
+  - Added `WithTenancy::with_tenancy_policy(TenantPolicy::access)` on `Application::configure()` for **1-line production-ready tenancy** — infers the subdomain base domain from `TENANT_BASE_DOMAIN` or `APP_URL`, authorizes every tenant request via `request.can(ability, tenant)` on the central DB BEFORE opening the target tenant's DB, and automatically attaches `ResolveTenantMiddleware` to both `web` (after `StartSession`) and `api` middleware groups.
+  - Added `.authorize_policy(TenantPolicy::access)` on `TenancyBuilder`, `ResolveTenantMiddleware`, and `TenantedServiceProvider` (plus `policy_authorizer`), supporting sync and async `#[policy]` methods taking `(&User, &str)` or `(Option<&User>, &str)` and returning `bool`, `laravel::auth::Access`, or `laravel::Result` of either — with **zero turbofish** at the call site.
+  - Denied decisions (including guests on `(&User, &str)` policies and `Access::deny*` variants) map cleanly to `TenantAuthDecision::Deny` (`404 Not Found`, anti-enumeration) before the tenant database is ever opened.
+
 ## [0.4.1] - 2026-12-07
 
 ### Security Hardening

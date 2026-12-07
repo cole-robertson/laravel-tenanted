@@ -37,15 +37,17 @@ pub enum TenantedError {
     UnauthorizedTenant { tenant: String },
 
     /// An untrusted HTTP tenant resolver (subdomain, header, or custom resolver) resolved a tenant
-    /// without `.authorize_tenant(...)` or explicit `.allow_public_tenants()` configured.
-    /// Fails closed before opening the tenant database to prevent accidental cross-tenant access.
+    /// without `.authorize_policy(...)` / `.authorize_tenant(...)` or explicit
+    /// `.allow_public_tenants()` configured. Fails closed before opening the tenant database to
+    /// prevent accidental cross-tenant access.
     #[status(500)]
     MissingTenantAuthorizer { tenant: String },
 
     /// `TenantedServiceProvider` refused to boot with `APP_ENV=production` (laravel-rust's default
     /// when `APP_ENV` is unset): its `ResolveTenantMiddleware` picks the tenant from
     /// client-controlled input (or a session without `.trust_signed_session()`) and neither
-    /// `.authorize_tenant(...)` nor `.allow_public_tenants()` is configured.
+    /// `.authorize_policy(...)` / `.authorize_tenant(...)` nor `.allow_public_tenants()` is
+    /// configured.
     #[status(500)]
     TenantAuthorizationNotConfigured { resolver: String },
 
@@ -134,11 +136,11 @@ impl fmt::Display for TenantedError {
             }
             Self::MissingTenantAuthorizer { tenant } => write!(
                 f,
-                "refusing to open tenant `{tenant}` without a tenant authorizer — configure `.authorize_tenant(...)`, `.trust_signed_session()` (for session resolvers), or explicitly opt in with `.allow_public_tenants()`"
+                "refusing to open tenant `{tenant}` without a tenant authorizer — configure `.with_tenancy_policy(...)` / `.authorize_policy(...)` / `.authorize_tenant(...)`, `.trust_signed_session()` (for session resolvers), or explicitly opt in with `.allow_public_tenants()`"
             ),
             Self::TenantAuthorizationNotConfigured { resolver } => write!(
                 f,
-                "refusing to boot with APP_ENV=production: tenants are resolved from {resolver} but nothing checks that the request may enter the tenant — configure `.authorize_tenant(...)`, or opt out explicitly with `.allow_public_tenants()` (public multi-tenant apps) or `.trust_signed_session()` (session resolvers)"
+                "refusing to boot with APP_ENV=production: tenants are resolved from {resolver} but nothing checks that the request may enter the tenant — configure `.with_tenancy_policy(...)` / `.authorize_policy(...)` / `.authorize_tenant(...)`, or opt out explicitly with `.allow_public_tenants()` (public multi-tenant apps) or `.trust_signed_session()` (session resolvers)"
             ),
             Self::TenantNotFound { tenant } => {
                 write!(f, "tenant `{tenant}` does not exist")
