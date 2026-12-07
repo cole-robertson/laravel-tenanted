@@ -563,15 +563,13 @@ impl ResolveTenantMiddleware {
         // `:authority` on the request URI when no `Host` header is present).
         let host_header = extract_single_header(request, "host")?;
         let uri_authority = request.uri().authority().map(|a| a.as_str());
-        if let (Some(h), Some(a)) = (host_header, uri_authority) {
-            let h_norm = h.trim().trim_end_matches('.');
-            let a_norm = a.trim().trim_end_matches('.');
-            if !h_norm.eq_ignore_ascii_case(a_norm) {
-                return Err(TenantedError::InvalidTenantId {
-                    raw: h.to_owned(),
-                    reason: "Host header does not match request URI authority".into(),
-                });
-            }
+        if let (Some(h), Some(a)) = (host_header, uri_authority)
+            && normalize_authority(h) != normalize_authority(a)
+        {
+            return Err(TenantedError::InvalidTenantId {
+                raw: h.to_owned(),
+                reason: "Host header does not match request URI authority".into(),
+            });
         }
         let host = host_header.or(uri_authority);
 
@@ -582,6 +580,25 @@ impl ResolveTenantMiddleware {
         };
 
         Ok(self.resolve_from_headers(host, header_val))
+    }
+}
+
+/// Normalize an HTTP `Host` header or `:authority` value for anti-smuggling comparison:
+/// strips optional trailing FQDN dot(s) from the host portion (BEFORE `:port`, while preserving
+/// bracketed IPv6 literals like `[::1]:443`) and lowercases the host.
+fn normalize_authority(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((ip, tail)) = rest.split_once(']') {
+            return format!("[{}]{tail}", ip.to_ascii_lowercase());
+        }
+        return s.to_ascii_lowercase();
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{}:{port}", host.trim_end_matches('.').to_ascii_lowercase())
+        }
+        _ => s.trim_end_matches('.').to_ascii_lowercase(),
     }
 }
 
@@ -651,5 +668,30 @@ impl laravel::http::Middleware for ResolveTenantMiddleware {
             None if self.required => Err(TenantedError::MissingTenant.into()),
             None => Ok(next.run(request).await),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_authority_handles_trailing_dot_before_port_and_ipv6() {
+        assert_eq!(
+            normalize_authority("Acme.App.Com.:443"),
+            normalize_authority("acme.app.com:443")
+        );
+        assert_eq!(
+            normalize_authority("acme.app.com."),
+            normalize_authority("acme.app.com")
+        );
+        assert_eq!(
+            normalize_authority("[::1]:8080"),
+            "[::1]:8080"
+        );
+        assert_ne!(
+            normalize_authority("evil.app.com.:443"),
+            normalize_authority("acme.app.com:443")
+        );
     }
 }

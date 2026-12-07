@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use laravel::config::database::ConnectionConfig;
@@ -66,45 +67,122 @@ pub fn active_tenant(context_key: &str) -> Option<String> {
     None
 }
 
-/// RAII guard that restores a `laravel::context` key when leaving a tenant or central scope
-/// (even on early return, error, or panic/cancellation).
-struct ContextRestoreGuard {
-    key: String,
-    previous: Option<serde_json::Value>,
-    active: bool,
+/// Per-`laravel::context::Context` active scope tracker so concurrent `tokio::join!` /
+/// `tokio::select!` branches on the same request never corrupt or leak `laravel::context[key]`
+/// when completing out of order, while preserving `laravel::task::spawn` inheritance across
+/// `.await` points while a scope is live.
+struct ContextScopeEntry {
+    baseline: Option<serde_json::Value>,
+    active: Vec<(u64, Option<String>)>,
 }
 
-impl ContextRestoreGuard {
-    fn set(key: &str, value: Option<&str>) -> Self {
-        if Context::current().is_none() {
-            return Self {
-                key: String::new(),
-                previous: None,
-                active: false,
-            };
-        }
-        let previous = laravel::context::get::<serde_json::Value>(key);
-        match value {
-            Some(v) => laravel::context::add(key, v),
-            None => laravel::context::forget(key),
+static CONTEXT_SCOPES: OnceLock<Mutex<HashMap<(u64, String), ContextScopeEntry>>> = OnceLock::new();
+static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_CTX_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const HIDDEN_CTX_ID_KEY: &str = "__laravel_tenanted_ctx_id";
+
+fn context_scopes() -> &'static Mutex<HashMap<(u64, String), ContextScopeEntry>> {
+    CONTEXT_SCOPES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn current_context_id() -> Option<u64> {
+    Context::current()?;
+    if let Some(id) = laravel::context::get_hidden::<u64>(HIDDEN_CTX_ID_KEY) {
+        return Some(id);
+    }
+    let id = NEXT_CTX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    laravel::context::add_hidden(HIDDEN_CTX_ID_KEY, id);
+    Some(id)
+}
+
+fn apply_context_value(key: &str, value: Option<&str>) {
+    match value {
+        Some(v) => laravel::context::add(key, v),
+        None => laravel::context::forget(key),
+    }
+}
+
+struct ContextSyncFuture<F> {
+    ctx_id: Option<u64>,
+    scope_id: u64,
+    key: String,
+    value: Option<String>,
+    inner: Pin<Box<F>>,
+}
+
+impl<F> ContextSyncFuture<F> {
+    fn new(key: impl Into<String>, value: Option<String>, fut: F) -> Self {
+        let key = key.into();
+        let scope_id = NEXT_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ctx_id = current_context_id();
+        if let Some(cid) = ctx_id {
+            let mut map = context_scopes().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry((cid, key.clone()))
+                .or_insert_with(|| ContextScopeEntry {
+                    baseline: laravel::context::get::<serde_json::Value>(&key),
+                    active: Vec::new(),
+                });
+            entry.active.push((scope_id, value.clone()));
+            apply_context_value(&key, value.as_deref());
         }
         Self {
-            key: key.to_owned(),
-            previous,
-            active: true,
+            ctx_id,
+            scope_id,
+            key,
+            value,
+            inner: Box::pin(fut),
         }
     }
 }
 
-impl Drop for ContextRestoreGuard {
+impl<F> Drop for ContextSyncFuture<F> {
     fn drop(&mut self) {
-        if !self.active || Context::current().is_none() {
+        let Some(cid) = self.ctx_id else {
+            return;
+        };
+        if Context::current().is_none() {
+            let mut map = context_scopes().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&(cid, self.key.clone())) {
+                entry.active.retain(|(id, _)| *id != self.scope_id);
+                if entry.active.is_empty() {
+                    map.remove(&(cid, self.key.clone()));
+                }
+            }
             return;
         }
-        match &self.previous {
-            Some(prev) => laravel::context::add(&self.key, prev),
-            None => laravel::context::forget(&self.key),
+        let restore_action: Result<Option<String>, Option<serde_json::Value>> = {
+            let mut map = context_scopes().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&(cid, self.key.clone())) {
+                entry.active.retain(|(id, _)| *id != self.scope_id);
+                if let Some((_, top_val)) = entry.active.last() {
+                    Ok(top_val.clone())
+                } else {
+                    let baseline = entry.baseline.clone();
+                    map.remove(&(cid, self.key.clone()));
+                    Err(baseline)
+                }
+            } else {
+                Err(None)
+            }
+        };
+        match restore_action {
+            Ok(active_val) => apply_context_value(&self.key, active_val.as_deref()),
+            Err(Some(prev)) => laravel::context::add(&self.key, prev),
+            Err(None) => laravel::context::forget(&self.key),
         }
+    }
+}
+
+impl<F: Future> Future for ContextSyncFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.ctx_id.is_some() && Context::current().is_some() {
+            apply_context_value(&this.key, this.value.as_deref());
+        }
+        this.inner.as_mut().poll(cx)
     }
 }
 
@@ -453,17 +531,17 @@ impl TenantManager {
         // Ensure connection is open, migrated, and pinned in-flight before executing `fut`.
         let pin = self.acquire_pinned_connection(&clean).await?;
 
-        let _ctx_guard = ContextRestoreGuard::set(&self.config.context_key, Some(&clean));
-
         let entered_tenant = clean.clone();
         let entered_conn = conn_name.clone();
+        let ctx_key = self.config.context_key.clone();
+        let ctx_tenant = clean.clone();
         let result = self
             .db
             .using_connection(
                 conn_name,
                 CURRENT_TENANT.scope(
                     Some(clean),
-                    Box::pin(async move {
+                    ContextSyncFuture::new(ctx_key, Some(ctx_tenant), async move {
                         if Context::current().is_some() {
                             let _ = TenantEntered {
                                 tenant: entered_tenant.clone(),
@@ -563,11 +641,11 @@ impl TenantManager {
     where
         F: Future<Output = laravel::Result<T>>,
     {
-        let _ctx_guard = ContextRestoreGuard::set(&self.config.context_key, None);
+        let ctx_key = self.config.context_key.clone();
         self.db
             .using_connection(
                 self.landlord_connection.clone(),
-                CURRENT_TENANT.scope(None, Box::pin(fut)),
+                CURRENT_TENANT.scope(None, ContextSyncFuture::new(ctx_key, None, fut)),
             )
             .await
     }
@@ -1040,16 +1118,9 @@ impl TenantManager {
 
         // Immediately invalidate all cached keys & locks for this tenant so recreating the same
         // slug later can never resurrect stale data from the deleted tenant, and eagerly forget
-        // tracked physical keys on the backing cache store (important for shared Redis/DB caches).
-        let stale_keys = self.cache_epochs.bump_all(&clean);
-        if !stale_keys.is_empty()
-            && Context::current().is_some()
-            && let Ok(repo) = laravel::cache::manager().default_store()
-        {
-            for full_key in stale_keys {
-                let _ = repo.forget(&full_key).await;
-            }
-        }
+        // tracked physical keys directly on the underlying cache stores/repositories (avoiding
+        // double-prefixing or NoTenant errors when the default store is TenantedCacheStore).
+        self.cache_epochs.evict_all(&clean).await;
 
         // Clean up tenant directories on any storage disks opted into automatic cleanup.
         if Context::current().is_some() && !self.config.cleanup_storage_disks.is_empty() {
