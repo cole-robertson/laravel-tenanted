@@ -28,7 +28,12 @@ pub enum TenantedError {
     InvalidTenantId { raw: String, reason: String },
 
     /// The request was not authorized to access the resolved tenant.
-    #[status(403)]
+    ///
+    /// Renders as `404 Not Found` with the same message as [`TenantedError::TenantNotFound`], so
+    /// a caller who is not a member cannot tell a tenant they may not enter from one that does not
+    /// exist. (Broadcast channel auth answers `403`, as `laravel::broadcast` does for every denied
+    /// subscription.)
+    #[status(404)]
     UnauthorizedTenant { tenant: String },
 
     /// An untrusted HTTP tenant resolver (subdomain, header, or custom resolver) resolved a tenant
@@ -36,6 +41,13 @@ pub enum TenantedError {
     /// Fails closed before opening the tenant database to prevent accidental cross-tenant access.
     #[status(500)]
     MissingTenantAuthorizer { tenant: String },
+
+    /// `TenantedServiceProvider` refused to boot with `APP_ENV=production` (laravel-rust's default
+    /// when `APP_ENV` is unset): its `ResolveTenantMiddleware` picks the tenant from
+    /// client-controlled input (or a session without `.trust_signed_session()`) and neither
+    /// `.authorize_tenant(...)` nor `.allow_public_tenants()` is configured.
+    #[status(500)]
+    TenantAuthorizationNotConfigured { resolver: String },
 
     /// A tenant database does not exist and `auto_create(false)` prevented implicit provisioning.
     #[status(404)]
@@ -92,12 +104,17 @@ impl fmt::Display for TenantedError {
             Self::InvalidTenantId { raw, reason } => {
                 write!(f, "invalid tenant_id {raw:?}: {reason}")
             }
+            // Deliberately identical to `TenantNotFound`: see the variant docs.
             Self::UnauthorizedTenant { tenant } => {
-                write!(f, "unauthorized access to tenant `{tenant}`")
+                write!(f, "tenant `{tenant}` does not exist")
             }
             Self::MissingTenantAuthorizer { tenant } => write!(
                 f,
                 "refusing to open tenant `{tenant}` from untrusted HTTP input without a tenant authorizer — configure `.authorize_tenant(...)`, use `.session(...)`, or explicitly opt in with `.allow_public_tenants()`"
+            ),
+            Self::TenantAuthorizationNotConfigured { resolver } => write!(
+                f,
+                "refusing to boot with APP_ENV=production: tenants are resolved from {resolver} but nothing checks that the request may enter the tenant — configure `.authorize_tenant(...)`, or opt out explicitly with `.allow_public_tenants()` (public multi-tenant apps) or `.trust_signed_session()` (session resolvers)"
             ),
             Self::TenantNotFound { tenant } => {
                 write!(f, "tenant `{tenant}` does not exist")

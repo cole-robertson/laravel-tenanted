@@ -1,14 +1,22 @@
 //! First-class `laravel::http::Middleware` resolving and authorizing a customer's tenant per HTTP
 //! request BEFORE entering [`crate::TenantManager::run`].
 //!
-//! By default, untrusted HTTP tenant resolvers (`subdomain`, `header`, `custom` / `resolve_tenant`,
-//! and `from_env`) **fail closed** with [`TenantedError::MissingTenantAuthorizer`] (`500`) until
-//! you either:
+//! Every tenant resolver (`subdomain`, `header`, `custom` / `resolve_tenant`, `from_env`, and
+//! `session`) **fails closed** with [`TenantedError::MissingTenantAuthorizer`] (`500`) until you
+//! either:
 //! - configure `.authorize_tenant(...)` (runs on the central/landlord connection BEFORE opening
-//!   the target tenant's database),
-//! - switch to signed-session resolution via [`ResolveTenantMiddleware::from_session`] /
-//!   `t.session("active_org")`, or
-//! - explicitly opt in to unauthenticated/public multi-tenant access with `.allow_public_tenants()`.
+//!   the target tenant's database, on every request — including session-resolved ones, so a
+//!   revoked membership takes effect on the next request),
+//! - explicitly opt in to unauthenticated/public multi-tenant access with `.allow_public_tenants()`,
+//!   or
+//! - for session resolvers only, explicitly trust the session value with `.trust_signed_session()`.
+//!
+//! With `APP_ENV=production` (laravel-rust's default when `APP_ENV` is unset),
+//! [`crate::TenantedServiceProvider`] refuses to boot in that state instead
+//! ([`TenantedError::TenantAuthorizationNotConfigured`]).
+//!
+//! A denied request gets `404 Not Found` ([`TenantedError::UnauthorizedTenant`]), the same status
+//! and message as a tenant that does not exist.
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -39,9 +47,11 @@ pub enum TenantResolverTrust {
     /// Tenant identifier originates from a server-signed / encrypted Laravel session cookie
     /// (created via [`ResolveTenantMiddleware::from_session`] / `t.session(...)`).
     ///
-    /// Allowed without a mandatory authorizer because clients cannot forge signed session values;
-    /// stacking `.authorize_tenant(...)` is still supported and recommended for live membership
-    /// and revocation re-checks on every request.
+    /// Clients cannot forge the value, but it was written when the user switched org and stays
+    /// valid after their membership is revoked. So, like untrusted input, it requires
+    /// `.authorize_tenant(...)` (re-checked on every request) unless you explicitly opt out with
+    /// [`ResolveTenantMiddleware::trust_signed_session`] or
+    /// [`ResolveTenantMiddleware::allow_public_tenants`].
     SignedSession,
 }
 
@@ -49,8 +59,9 @@ pub enum TenantResolverTrust {
 pub enum TenantAuthDecision {
     /// Authorization succeeded; proceed to open the tenant database and run downstream handlers.
     Allow,
-    /// Authorization failed; reject immediately with [`TenantedError::UnauthorizedTenant`] (`403`)
-    /// without opening or hydrating the target tenant's database.
+    /// Authorization failed; reject immediately with [`TenantedError::UnauthorizedTenant`] (`404`,
+    /// indistinguishable from a missing tenant) without opening or hydrating the target tenant's
+    /// database.
     Deny,
     /// Short-circuit the request immediately with a custom HTTP response (for example,
     /// `Redirect::to("/login").into_response()`) without opening the target tenant's database.
@@ -70,8 +81,8 @@ impl std::fmt::Debug for TenantAuthDecision {
 /// Flexible return type accepted from [`ResolveTenantMiddleware::authorize_tenant`] hooks.
 ///
 /// Implemented for:
-/// - `()` → allow (pair with `laravel::abort_unless(..., 403)?` or `Err(...)` to deny)
-/// - `bool` → `true` allows, `false` denies with [`TenantedError::UnauthorizedTenant`] (`403`)
+/// - `()` → allow (pair with `laravel::abort_unless(..., 404)?` or `Err(...)` to deny)
+/// - `bool` → `true` allows, `false` denies with [`TenantedError::UnauthorizedTenant`] (`404`)
 /// - `Option<laravel::http::Response>` → `None` allows, `Some(response)` short-circuits immediately
 ///   (e.g. `Ok(Some(Redirect::to("/login").into_response()))`)
 /// - [`TenantAuthDecision`] → explicit `Allow` / `Deny` / `Respond(response)`
@@ -218,6 +229,9 @@ pub struct TenantAuthPolicy {
     pub authorizer: Option<Arc<dyn TenantAuthorizer>>,
     pub signed_session_key: Option<String>,
     pub allow_public_tenants: bool,
+    /// Explicit `.trust_signed_session()` opt-out: a session resolver without an authorizer lets
+    /// the session's tenant through (and nothing else).
+    pub trust_signed_session: bool,
 }
 
 impl std::fmt::Debug for TenantAuthPolicy {
@@ -226,6 +240,7 @@ impl std::fmt::Debug for TenantAuthPolicy {
             .field("has_authorizer", &self.authorizer.is_some())
             .field("signed_session_key", &self.signed_session_key)
             .field("allow_public_tenants", &self.allow_public_tenants)
+            .field("trust_signed_session", &self.trust_signed_session)
             .finish()
     }
 }
@@ -246,6 +261,7 @@ pub struct ResolveTenantMiddleware {
     signed_session_key: Option<String>,
     authorizer: Option<Arc<dyn TenantAuthorizer>>,
     allow_public_tenants: bool,
+    trust_signed_session: bool,
 }
 
 impl std::fmt::Debug for ResolveTenantMiddleware {
@@ -260,6 +276,7 @@ impl std::fmt::Debug for ResolveTenantMiddleware {
             .field("signed_session_key", &self.signed_session_key)
             .field("has_authorizer", &self.authorizer.is_some())
             .field("allow_public_tenants", &self.allow_public_tenants)
+            .field("trust_signed_session", &self.trust_signed_session)
             .finish()
     }
 }
@@ -276,6 +293,7 @@ impl Default for ResolveTenantMiddleware {
             signed_session_key: None,
             authorizer: None,
             allow_public_tenants: false,
+            trust_signed_session: false,
         }
     }
 }
@@ -323,8 +341,9 @@ impl ResolveTenantMiddleware {
     ///
     /// Marks this resolver as [`TenantResolverTrust::SignedSession`] and `.optional()` so public
     /// routes (`/login`, `/register`) pass through cleanly when no tenant is selected in the
-    /// session. You can still chain [`.authorize_tenant(...)`](Self::authorize_tenant) to verify
-    /// live membership / revocation on every request.
+    /// session. Chain [`.authorize_tenant(...)`](Self::authorize_tenant) so membership is
+    /// re-checked on every request (a revoked member is refused on their next request), or opt out
+    /// explicitly with [`.trust_signed_session()`](Self::trust_signed_session).
     pub fn from_session(session_key: impl Into<String>) -> Self {
         let key = session_key.into();
         let key_for_closure = key.clone();
@@ -340,6 +359,7 @@ impl ResolveTenantMiddleware {
             signed_session_key: Some(key),
             authorizer: None,
             allow_public_tenants: false,
+            trust_signed_session: false,
         }
     }
 
@@ -362,6 +382,7 @@ impl ResolveTenantMiddleware {
             signed_session_key: None,
             authorizer: None,
             allow_public_tenants: false,
+            trust_signed_session: false,
         }
     }
 
@@ -373,9 +394,11 @@ impl ResolveTenantMiddleware {
     /// - a named `async fn(&Request, &str) -> laravel::Result<O>`, or
     /// - any [`TenantAuthorizer`] implementation.
     ///
-    /// The return outcome `O` may be `()` (allow / error to deny), `bool` (`false` -> `403`
+    /// The return outcome `O` may be `()` (allow / error to deny), `bool` (`false` -> `404`
     /// [`TenantedError::UnauthorizedTenant`]), `Option<laravel::http::Response>` (`Some(resp)`
     /// short-circuits immediately), or [`TenantAuthDecision`].
+    ///
+    /// Runs for every resolver, including [`from_session`](Self::from_session).
     pub fn authorize_tenant<M>(mut self, authorizer: impl IntoTenantAuthorizer<M>) -> Self {
         self.authorizer = Some(authorizer.into_tenant_authorizer());
         self
@@ -386,6 +409,16 @@ impl ResolveTenantMiddleware {
     /// single-tenant edge deployments).
     pub fn allow_public_tenants(mut self) -> Self {
         self.allow_public_tenants = true;
+        self
+    }
+
+    /// Explicitly trust a signed-session tenant without re-checking membership on each request.
+    ///
+    /// Only affects [`from_session`](Self::from_session) resolvers: the tenant stored in the
+    /// session is entered as-is, so revoking a user's membership has no effect until their
+    /// session changes. Prefer [`.authorize_tenant(...)`](Self::authorize_tenant).
+    pub fn trust_signed_session(mut self) -> Self {
+        self.trust_signed_session = true;
         self
     }
 
@@ -404,13 +437,32 @@ impl ResolveTenantMiddleware {
         self.allow_public_tenants
     }
 
-    /// Return `true` when this middleware resolves from untrusted HTTP input and has neither
-    /// `.authorize_tenant(...)` nor `.allow_public_tenants()` configured — causing tenant HTTP
-    /// requests to fail closed with [`TenantedError::MissingTenantAuthorizer`] (`500`).
+    /// Return `true` when this middleware has neither `.authorize_tenant(...)` nor
+    /// `.allow_public_tenants()` configured (nor `.trust_signed_session()` on a session
+    /// resolver) — causing tenant HTTP requests to fail closed with
+    /// [`TenantedError::MissingTenantAuthorizer`] (`500`), and `TenantedServiceProvider` to
+    /// refuse to boot when `APP_ENV=production`.
     pub fn requires_authorizer(&self) -> bool {
-        self.trust == TenantResolverTrust::UntrustedHttp
-            && self.authorizer.is_none()
-            && !self.allow_public_tenants
+        let trusted_session =
+            self.trust == TenantResolverTrust::SignedSession && self.trust_signed_session;
+        self.authorizer.is_none() && !self.allow_public_tenants && !trusted_session
+    }
+
+    /// Human-readable description of where this middleware reads the tenant from (used in boot
+    /// errors and warnings).
+    pub fn resolver_description(&self) -> String {
+        if let Some(ref key) = self.signed_session_key {
+            return format!("the session key `{key}`");
+        }
+        if self.custom_resolver.is_some() {
+            return "a custom resolver (request path/headers)".into();
+        }
+        match (&self.base_domain, &self.header_name) {
+            (Some(base), Some(h)) => format!("the `*.{base}` subdomain and the `{h}` header"),
+            (Some(base), None) => format!("the `*.{base}` subdomain"),
+            (None, Some(h)) => format!("the `{h}` header"),
+            (None, None) => "the request".into(),
+        }
     }
 
     /// Extract the [`TenantAuthPolicy`] represented by this middleware so [`crate::TenantManager`]
@@ -421,6 +473,7 @@ impl ResolveTenantMiddleware {
             authorizer: self.authorizer.clone(),
             signed_session_key: self.signed_session_key.clone(),
             allow_public_tenants: self.allow_public_tenants,
+            trust_signed_session: self.trust_signed_session,
         }
     }
 
@@ -565,8 +618,8 @@ impl laravel::http::Middleware for ResolveTenantMiddleware {
                 // 1. Validate tenant identifier strictly before authorization or DB access.
                 let tid = sanitize_tenant_id(&raw_tid)?;
 
-                // 2. Fail closed for untrusted HTTP resolvers missing both an authorizer and
-                //    explicit `.allow_public_tenants()` BEFORE opening/hydrating the tenant DB.
+                // 2. Fail closed when no authorizer and no explicit opt-out is configured, BEFORE
+                //    opening/hydrating the tenant DB.
                 if self.requires_authorizer() {
                     return Err(TenantedError::MissingTenantAuthorizer { tenant: tid }.into());
                 }

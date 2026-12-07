@@ -119,15 +119,15 @@ pub async fn manager() -> laravel::Result<Arc<TenantManager>> {
 }
 
 /// Authorize an HTTP, WebSocket, or SSE `request` to access `tenant` using the application's
-/// configured tenant authorization policy (`.authorize_tenant(...)`, `.session(...)`, or
-/// `.allow_public_tenants()`), executing on the central/landlord connection BEFORE opening the
-/// target tenant's database.
+/// configured tenant authorization policy (`.authorize_tenant(...)`, `.allow_public_tenants()`,
+/// or `.session(...)` + `.trust_signed_session()`), executing on the central/landlord connection
+/// BEFORE opening the target tenant's database.
 ///
 /// - Returns `Ok(None)` when authorized.
 /// - Returns `Ok(Some(response))` when the authorizer short-circuited with a custom response.
-/// - Returns `Err(TenantedError::UnauthorizedTenant)` (`403`) when denied.
-/// - Returns `Err(TenantedError::MissingTenantAuthorizer)` (`500`) when no authorizer, signed
-///   session, or `allow_public_tenants()` was configured (fail-closed).
+/// - Returns `Err(TenantedError::UnauthorizedTenant)` (`404`) when denied.
+/// - Returns `Err(TenantedError::MissingTenantAuthorizer)` (`500`) when no authorizer,
+///   `allow_public_tenants()`, or trusted signed session was configured (fail-closed).
 pub async fn authorize_request(
     request: &laravel::http::Request,
     tenant: &str,
@@ -290,7 +290,12 @@ pub fn cache_store(store_name: &str) -> laravel::Result<TenantedCache> {
 pub fn storage() -> laravel::Result<TenantedStorage> {
     let disk = laravel::storage::default_disk()?;
     let (key, prefix) = global_manager()
-        .map(|m| (m.config.context_key.clone(), m.config.storage_prefix.clone()))
+        .map(|m| {
+            (
+                m.config.context_key.clone(),
+                m.config.storage_prefix.clone(),
+            )
+        })
         .unwrap_or_else(|| ("tenant".into(), "tenants".into()));
     TenantedStorage::for_current(disk, &key, &prefix)
 }
@@ -301,7 +306,12 @@ pub fn storage() -> laravel::Result<TenantedStorage> {
 pub fn storage_disk(disk_name: &str) -> laravel::Result<TenantedStorage> {
     let disk = laravel::storage::disk(disk_name)?;
     let (key, prefix) = global_manager()
-        .map(|m| (m.config.context_key.clone(), m.config.storage_prefix.clone()))
+        .map(|m| {
+            (
+                m.config.context_key.clone(),
+                m.config.storage_prefix.clone(),
+            )
+        })
         .unwrap_or_else(|| ("tenant".into(), "tenants".into()));
     TenantedStorage::for_current(disk, &key, &prefix)
 }

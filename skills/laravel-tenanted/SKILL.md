@@ -41,6 +41,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
    - When querying a central-only model or running code outside a tenant scope, use `#[model(connection = "central")]` or `laravel_tenanted::without_tenant(async { ... }).await`.
 3. **Never bypass fail-closed safety:**
    - `.with_tenancy()` / `.with_tenancy_using(...)` enables `require_tenant(true)` by default so queries outside a tenant scope error loudly (`NoTenant`). Keep it enabled.
+   - Always configure `.authorize_tenant(...)` (membership check on the central DB) for every resolver, `.session(...)` included. Without it — or an explicit `.allow_public_tenants()` / `.trust_signed_session()` — the app refuses to boot with `APP_ENV=production` (laravel-rust's default). Denials render `404`, same as a missing tenant.
    - Keep `.auto_create(false)` in production (default when `APP_ENV=production`) so bot traffic to random subdomains cannot create databases. Provision explicitly via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
 4. **Module-level migrations in `laravel-rust 0.2`:**
    - Always declare central migrations at module level: `laravel::db::migrations!(fn migrations = "database/migrations");`, then pass `.with_migrations(migrations())`.
@@ -52,12 +53,12 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 7. **Pairing with LiteBucket (Stateless Cloud / Laravel Cloud):**
    - For durable SQLite on S3 / Cloudflare R2 / Laravel Cloud Object Storage, add `laravel-litebucket = "0.2"`, call `.with_litebucket()`, and call `t.litebucket()` (or `t.litebucket_from_env()` to keep local SQLite in dev/tests) inside `.with_tenancy_using(|t| ...)`.
 8. **PostgreSQL & MySQL:**
-   - Default to SQLite (`laravel-tenanted = "0.2"`).
+   - Default to SQLite (`laravel-tenanted = "0.3"`).
    - If the user requires Postgres, use `default-features = false, features = ["postgres"]` and lead with **schema-per-tenant on one database**: `postgres://user:pass@host:5432/myapp?options=-c%20search_path%3D%22tenant_{tenant}%22` (note quoted schema name so hyphenated slugs like `acme-corp` work). Use `.../tenant_{tenant}` only when logical DB-per-tenant on one server is required.
 
 ## 3. Canonical Setup Patterns
 
-### Zero-config subdomain tenancy
+### Zero-config subdomain tenancy (local development; add `.authorize_tenant(...)` via `.with_tenancy_using` before production)
 ```rust
 use laravel_tenanted::WithTenancy;
 
@@ -86,6 +87,7 @@ laravel::Application::configure()
         t.litebucket_from_env()
             .session("active_org")
             .central_connection("central")
+            .authorize_tenant(is_org_member) // re-checked every request; required in production
             .auto_create(false)
             .allow_untenanted_cache()
             .create_table("projects", |table| {

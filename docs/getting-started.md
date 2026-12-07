@@ -64,14 +64,14 @@ Incoming Request (acme.myapp.com)
 ```toml
 # Cargo.toml (SQLite default)
 [dependencies]
-laravel-tenanted = "0.2"
+laravel-tenanted = "0.3"
 ```
 
 If your app uses PostgreSQL or MySQL and does not need SQLite:
 
 ```toml
 [dependencies]
-laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.3", default-features = false, features = ["postgres"] }
 ```
 
 ### 2. Enable Tenancy in 1 Line
@@ -96,6 +96,10 @@ laravel::Application::configure()
     .with_tenancy_using(|t| {
         t.subdomain("myapp.com")
             .auto_create(false) // reject unknown tenants with 404
+            // Required in production: who may enter `tenant`? (denials are 404 too)
+            .authorize_tenant(async |req: &laravel::http::Request, tenant: &str| {
+                is_member(req, tenant).await
+            })
             .create_table("invoices", |table| {
                 table.id();
                 table.string("label").unique();
@@ -109,6 +113,7 @@ laravel::Application::configure()
 With `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automatically wires:
 - **Database template & pool limits** from env vars (defaulting to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, `max_open_tenants = 64`, `max_connections_per_tenant = 4`)
 - **Fail-closed mode (`require_tenant`)** enabled by default so accidental queries outside a tenant scope fail loudly instead of leaking data
+- **Fail-closed tenant authorization** — without `.authorize_tenant(...)` (or an explicit `.allow_public_tenants()`), the app refuses to boot with `APP_ENV=production` (laravel-rust's default) and refuses tenant requests with `500` elsewhere, so the 1-line `.with_tenancy()` above is for local development
 - **`ResolveTenantMiddleware` + `TrustHosts`** auto-configured from `TENANT_BASE_DOMAIN` / `APP_URL` (ignoring `www`, `api`, `admin`), strictly subdomain-only by default so untrusted `X-Tenant-ID` headers on apex/ignored subdomains are ignored (call `.with_header_fallback("x-tenant-id")` or set `TENANT_HEADER=x-tenant-id` to opt in)
 - **Tenant-isolated `"tenanted"` cache store** registered and set as the default cache store (opt out with `.keep_default_cache()` or `.without_tenanted_cache()`)
 - **All 5 `tenant:*` Artisan commands** (`tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, `tenant:delete`)

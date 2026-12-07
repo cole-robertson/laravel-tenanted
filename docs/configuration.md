@@ -43,10 +43,11 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 | `subdomain_only` | `t.subdomain_only()` | Disables any HTTP header fallback so only subdomains resolve tenants (already the default on `t.subdomain(...)`). |
 | `with_header_fallback` | `t.with_header_fallback("x-tenant-id")` | Explicitly opts in to an HTTP header fallback when subdomain resolution does not match (e.g. local dev or trusted API gateway). |
 | `header` | `t.header("x-tenant-id")` | Resolves tenants from a custom HTTP header. |
-| `session` | `t.session("active_org")` | Resolves tenants from a signed Laravel session key (trusted by default; ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. You can still stack `.authorize_tenant(...)` for live revocation checks. |
+| `session` | `t.session("active_org")` | Resolves tenants from a signed Laravel session key (ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. Pair with `.authorize_tenant(...)`, which re-checks membership on every request, or opt out with `.trust_signed_session()`. |
 | `resolve_tenant` | `t.resolve_tenant(\|req\| ...)` | Custom tenant resolver closure (e.g. path prefix `/t/{tenant}/...`, headers, or host map). Untrusted by default — pair with `.authorize_tenant(...)` or `.allow_public_tenants()`. |
 | `authorize_tenant` | `t.authorize_tenant(async \|req: &Request, tenant: &str\| { ... })` | Middleware-level tenant authorizer running on the central/landlord DB AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's DB. Accepts inline async closures, named `async fn`s, or `TenantAuthorizer` structs returning `bool`, `()`, `Option<Response>`, or `TenantAuthDecision`. Also reused automatically by `TenantedChannelsExt` (`POST /broadcasting/auth`) and `laravel_tenanted::authorize_request`. |
-| `allow_public_tenants` | `t.allow_public_tenants()` | Explicitly opts in to allowing untrusted HTTP tenant resolution without `.authorize_tenant(...)` (for public multi-tenant storefronts, docs, or demos). Without either, untrusted HTTP resolvers fail closed with `500 MissingTenantAuthorizer`. |
+| `allow_public_tenants` | `t.allow_public_tenants()` | Explicitly opts in to allowing tenant resolution without `.authorize_tenant(...)` (for public multi-tenant storefronts, docs, or demos). Without either, the app refuses to boot with `APP_ENV=production` and refuses tenant requests with `500 MissingTenantAuthorizer` elsewhere. |
+| `trust_signed_session` | `t.trust_signed_session()` | `session(...)` only: enter the session's tenant without an authorizer. Revoked memberships keep access until the session changes — prefer `.authorize_tenant(...)`. |
 | `ignore_subdomains` | `t.ignore_subdomains(["www", "api", "admin", "status"])` | Subdomains treated as central/untenanted (defaults to `["www", "api", "admin"]`). |
 | `require_http_tenant` | `t.require_http_tenant()` | Rejects every HTTP request without a resolved tenant (`400` / `404`), instead of leaving public routes untenanted. |
 | `on_web_middleware` | `t.on_web_middleware()` | Attaches tenant middleware to the `web` group (after sessions/cookies). Note: leaves `/api/...` routes unscoped — use `.on_web_and_api_middleware()` when your app serves both web and API routes. |
@@ -105,7 +106,7 @@ LITEBUCKET_ENCRYPTION_KEY=pass:replace-with-a-strong-secret-passphrase
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
-laravel-tenanted = "0.2"
+laravel-tenanted = "0.3"
 laravel-litebucket = "0.2"
 ```
 
@@ -231,7 +232,7 @@ Application::configure()
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.3", default-features = false, features = ["postgres"] }
 ```
 
 ```rust

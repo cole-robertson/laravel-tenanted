@@ -927,6 +927,7 @@ async fn list_tenants_async_offloads_lister_to_blocking_pool_for_all_callers() {
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .without_http_middleware()
                 .create_table("invoices", |table| {
                     table.id();
                     table.string("label");
@@ -1020,6 +1021,7 @@ async fn list_tenants_async_offloads_lister_to_blocking_pool_for_all_callers() {
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(err_temp.config().url_template)
+                .without_http_middleware()
                 .discover_tenants(|| Err(laravel::Error::msg("s3 list_objects_v2 failed")));
         })
         .create();
@@ -1040,11 +1042,13 @@ async fn migrate_all_report_and_continue_on_error_cli_survive_broken_tenant() {
         laravel::Application::configure()
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
-                t.database(tpl).create_table("invoices", |table| {
-                    table.id();
-                    table.string("label");
-                    table.big_integer("cents");
-                });
+                t.database(tpl)
+                    .without_http_middleware()
+                    .create_table("invoices", |table| {
+                        table.id();
+                        table.string("label");
+                        table.big_integer("cents");
+                    });
             })
             .create()
     };
@@ -1053,6 +1057,7 @@ async fn migrate_all_report_and_continue_on_error_cli_survive_broken_tenant() {
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
                 t.database(tpl)
+                    .without_http_middleware()
                     .create_table("invoices", |table| {
                         table.id();
                         table.string("label");
@@ -1206,6 +1211,7 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
         .replace_env(Env::default())
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .without_http_middleware()
                 .create_table("invoices", |table| {
                     table.id();
                     table.string("label");
@@ -1264,11 +1270,13 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
         let app_v1 = laravel::Application::configure()
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
-                t.database(existing_tpl).create_table("invoices", |table| {
-                    table.id();
-                    table.string("label");
-                    table.big_integer("cents");
-                });
+                t.database(existing_tpl)
+                    .without_http_middleware()
+                    .create_table("invoices", |table| {
+                        table.id();
+                        table.string("label");
+                        table.big_integer("cents");
+                    });
             })
             .create();
         app_v1
@@ -1291,6 +1299,7 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
             .replace_env(Env::default())
             .with_tenancy_using(move |t| {
                 t.database(existing_tpl2)
+                    .without_http_middleware()
                     .create_table("invoices", |table| {
                         table.id();
                         table.string("label");
