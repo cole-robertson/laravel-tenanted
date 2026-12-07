@@ -45,7 +45,7 @@ use crate::provider::{
 /// Ergonomic fluent builder passed to [`WithTenancy::with_tenancy_using`].
 ///
 /// Unset options resolve lazily from `laravel::config::Env` inside
-/// [`TenantedServiceProvider::config`] (after `.env` and test `.with_env()` / `.replace_env()`
+/// `TenantedServiceProvider::config` (after `.env` and test `.with_env()` / `.replace_env()`
 /// overrides have loaded):
 /// - `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` (or `TENANT_DATABASE_URL`)
 /// - Fail-closed `require_tenant()` enabled by default (`auto_create = false` in all non-dev envs)
@@ -81,7 +81,7 @@ impl Default for TenancyBuilder {
 }
 
 impl TenancyBuilder {
-    /// Start with env-driven defaults resolved inside [`TenantedServiceProvider::config`] from
+    /// Start with env-driven defaults resolved inside `TenantedServiceProvider::config` from
     /// `laravel::config::Env` (so `.env` and `.with_env()` / `.replace_env()` are honored).
     pub fn from_env() -> Self {
         let config = TenantConfig::from_env();
@@ -515,7 +515,7 @@ impl TenancyBuilder {
 
     /// Direct mutable access to the underlying [`TenantConfig`] for advanced customization.
     ///
-    /// Marks config fields as explicitly overridden so [`TenantedServiceProvider::config`] does not
+    /// Marks config fields as explicitly overridden so `TenantedServiceProvider::config` does not
     /// overwrite direct mutations with env defaults.
     pub fn config_mut(&mut self) -> &mut TenantConfig {
         self.env_overrides.url_template = true;
