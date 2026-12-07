@@ -18,7 +18,7 @@ Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) a
 - **Zero wrapper boilerplate in controllers & jobs** — vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::query!()`, `db::transaction()`, Route Model Binding, DB validation (`unique` / `exists`), and `laravel::task::spawn` automatically route to the active tenant's database.
 - **Fail-closed by default (DB, HTTP, and WebSockets)** — `.with_tenancy()` enables fail-closed DB isolation (`require_tenant`) AND fail-closed HTTP tenant authorization: until you configure `.authorize_tenant(...)` (or explicitly opt out with `.allow_public_tenants()` / `.trust_signed_session()`), the app refuses to boot with `APP_ENV=production` (laravel-rust's default) and refuses every tenant request elsewhere — so an unauthorized request never opens another customer's database.
 - **Storage-agnostic** — works with **local SQLite** (default), **PostgreSQL**, **MySQL**, or **S3/R2-backed SQLite (LiteBucket)** by changing a single URL template.
-- **Full-stack tenant isolation** — HTTP subdomain/header/custom/signed-session resolution with 1-line native `#[laravel::auth::policy]` authorization (`.with_tenancy_policy(TenantPolicy::access)` / `.authorize_policy(...)`) and custom `.authorize_tenant(...)` hooks, `.on_web_and_api_middleware()` covering both web & `/api/...` groups, `Tenant` & `Option<Tenant>` extractors, fail-closed tenant-prefixed broadcasting & WebSocket channels (`laravel_tenanted::broadcast` + `TenantedChannelsExt`), automatic `laravel::context` propagation to queued jobs & logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()`), transactional schema migrations, in-flight-pinned LRU pool eviction, reusable `TenantIsolationAudit` test harness, lifecycle events, and 5 native Artisan commands.
+- **Full-stack tenant isolation** — zero-config signed-session resolution by default (no wildcard DNS needed) plus 1-line `path_prefix`, `subdomain`, `header`, and custom resolvers, 1-line native `#[laravel::auth::policy]` authorization (`.with_tenancy_policy(TenantPolicy::access)` / `.authorize_policy(...)`) and custom `.authorize_tenant(...)` hooks, automatic `web` + `api` middleware group coverage, `Tenant` & `Option<Tenant>` extractors, fail-closed tenant-prefixed broadcasting & WebSocket channels (`laravel_tenanted::broadcast` + `TenantedChannelsExt`), automatic `laravel::context` propagation to queued jobs & logs, tenant-prefixed `"tenanted"` cache & atomic locks, tenant-prefixed file storage (`laravel_tenanted::storage()`), transactional schema migrations, in-flight-pinned LRU pool eviction, reusable `TenantIsolationAudit` test harness, lifecycle events, and 5 native Artisan commands.
 
 ---
 
@@ -27,15 +27,15 @@ Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) a
 ```toml
 # SQLite (default — ideal for local-first, VPS, Kamal, Fly.io, edge, or LiteBucket):
 [dependencies]
-laravel-tenanted = "0.4"
+laravel-tenanted = "0.5"
 
 # PostgreSQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.4", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.5", default-features = false, features = ["postgres"] }
 
 # MySQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.4", default-features = false, features = ["mysql"] }
+laravel-tenanted = { version = "0.5", default-features = false, features = ["mysql"] }
 ```
 
 Requires `laravel-rust` `0.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV).
@@ -46,7 +46,7 @@ Requires `laravel-rust` `0.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV)
 
 ### 1. Enable Production-Ready Tenancy in 1 Line
 
-Import `laravel_tenanted::WithTenancy` and pass a native `#[laravel::auth::policy]` method directly to `.with_tenancy_policy(TenantPolicy::access)` on `Application::configure()` (infers subdomains from `TENANT_BASE_DOMAIN` / `APP_URL`, runs `req.can(TenantPolicy::access, tenant)` on the central DB before opening the tenant DB, and attaches to `web` + `api` middleware automatically — or call `.with_tenancy()` for local dev):
+Import `laravel_tenanted::WithTenancy` and pass a native `#[laravel::auth::policy]` method directly to `.with_tenancy_policy(TenantPolicy::access)` on `Application::configure()`. By default it resolves the active tenant from the signed Laravel session key `"tenant"` (**zero `.env` config and no wildcard DNS needed**), runs `req.can(TenantPolicy::access, tenant)` on the central DB before opening the tenant DB, and attaches to both `web` (after `StartSession`) and `api` middleware groups automatically:
 
 ```rust
 use std::process::ExitCode;
@@ -80,11 +80,11 @@ fn main() -> ExitCode {
 }
 ```
 
-Need to customize the subdomain, signed-session resolver, or tenant tables inline? Use `.with_tenancy_using(|t| ...)` with `.authorize_policy(TenantPolicy::access)` (or a custom `.authorize_tenant(...)` closure):
+Want a different resolver (URL path prefix, subdomain, header, or custom session key) or inline tenant migrations? Use `.with_tenancy_using(|t| ...)` with any of the 4 first-class 1-line resolvers — `t.session("tenant")` (default), `t.path_prefix("/orgs")`, `t.subdomain("yourapp.com")`, or `t.header("X-Tenant-ID")`:
 
 ```rust
 .with_tenancy_using(|t| {
-    t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
+    t.path_prefix("/orgs") // or t.session("tenant"), t.subdomain("yourapp.com"), t.header("X-Tenant-ID")
         .central_connection("central")
         .authorize_policy(TenantPolicy::access) // runs on central DB before opening tenant DB
         .create_table("invoices", |table| {
@@ -135,11 +135,11 @@ cargo run -- tenant:migrate --all --continue-on-error
 cargo run -- tenant:list
 ```
 
-### What `.with_tenancy()` Wires Automatically
+### What `.with_tenancy()` / `.with_tenancy_policy(...)` Wires Automatically
 
-- **Env-driven defaults:** `TENANT_DATABASE_URL` (defaults to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`), `TENANT_BASE_DOMAIN` (or inferred from `APP_URL`), `TENANT_AUTO_CREATE` (`false` when `APP_ENV=production`, `true` locally), and `TENANT_MAX_OPEN` (`64`).
-- **Fail-closed DB guard:** `require_tenant()` is enabled by default so accidental queries outside a tenant scope error immediately instead of leaking data.
-- **HTTP resolution + `TrustHosts`:** registers `ResolveTenantMiddleware` (subdomain + `X-Tenant-ID` fallback with anti-spoofing, ignoring `www`/`api`/`admin`, optional so `/health` works) and auto-trusts `myapp.com` & `*.myapp.com`. Add `.authorize_tenant(...)` via `.with_tenancy_using(...)` before deploying: without it the app will not boot with `APP_ENV=production`.
+- **Zero-config signed-session resolver (no wildcard DNS needed):** resolves from the signed Laravel session key `"tenant"` (or `TENANT_SESSION_KEY`) on both `web` (after `StartSession`) and `api` middleware groups. Set `TENANT_BASE_DOMAIN=yourapp.com` for automatic subdomain resolution (+ `TrustHosts`), or `TENANT_HEADER=X-Tenant-ID` for header resolution.
+- **Env-driven defaults:** `TENANT_DATABASE_URL` (defaults to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`), `TENANT_AUTO_CREATE` (`false` when `APP_ENV=production`, `true` locally), and `TENANT_MAX_OPEN` (`64`).
+- **Fail-closed DB & HTTP guards:** `require_tenant()` is enabled by default so accidental queries outside a tenant scope error immediately, and `.with_tenancy_policy(TenantPolicy::access)` enforces membership on the central DB before opening any tenant DB (without an authorizer or explicit opt-out, the app refuses to boot in `APP_ENV=production`).
 - **Tenant-isolated cache:** registers the `"tenanted"` cache store (`tenant:{id}:` prefixing, fail-closed) as the default cache store.
 - **DI + Artisan CLI:** binds `TenantManager` and registers `tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, and `tenant:delete`.
 
@@ -199,7 +199,7 @@ Read the full guides in [`docs/`](docs/):
 
 - **[Getting Started & Architecture](docs/getting-started.md)** — Why SQLite makes database-per-tenant practical, how `laravel-tenanted` works under the hood, 1-line `.with_tenancy()` setup, and fail-closed safety.
 - **[Configuration Reference & Real-World Recipes](docs/configuration.md)** — Every `TENANT_*` env var, all 27 `TenancyBuilder` methods, Laravel Cloud + LiteBucket auto-setup, custom domains, Postgres schema-per-tenant, and shadcn UI SDK starter kit setup.
-- **[Tenant Resolution & Routing](docs/resolution-and-routing.md)** — Subdomains, `TrustHosts`, anti-spoofing, headers, signed sessions (`.session("active_org")`), custom `resolve_tenant` closures, `Tenant` / `Option<Tenant>` extractors, Route Model Binding, and per-tenant validation.
+- **[Tenant Resolution & Routing](docs/resolution-and-routing.md)** — Signed sessions (default `"tenant"`), path prefixes (`t.path_prefix("/orgs")`), subdomains + `TrustHosts`, headers, custom `resolve_tenant` closures, `Tenant` / `Option<Tenant>` extractors, Route Model Binding, and per-tenant validation.
 - **[Models, Migrations & Central Data](docs/models-migrations-and-central.md)** — Tenanted vs. central models, `without_tenant`, `using_tenant`, `for_each`, zero-`Box::pin` schema blueprint migrations, LRU connection eviction, and Artisan CLI.
 - **[Queues, Cache, Storage, Events & Testing](docs/queues-cache-and-events.md)** — `laravel::context` job propagation, `"tenanted"` cache & atomic locks, `TenantedStorage` (`tenants/{id}/...`), lifecycle events, and isolated multi-tenant testing with `TempTenants`.
 - **[Inertia + React Starter Kit: Org Switcher & Super-Admin Tenancy](docs/inertia-org-switcher.md)** — Drop-in org/account switcher and super-admin workspace switching for `laravel-rust` + Inertia apps.
@@ -209,7 +209,7 @@ Read the full guides in [`docs/`](docs/):
 
 ## Deployable Example App
 
-See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.2"`.
+See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.5"`.
 
 For a minimal single-file example right inside this crate:
 

@@ -23,8 +23,8 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 | --- | --- |
 | Quick overview & index | `llms.txt`, `README.md` |
 | Architecture, why SQLite, fail-closed model | `getting-started.md` |
-| All `TENANT_*` env vars, all 27 `TenancyBuilder` methods, real-world recipes | `configuration.md` |
-| Subdomain/header/session/custom resolvers, extractors, RMB, validation | `resolution-and-routing.md` |
+| All `TENANT_*` env vars, `TenancyBuilder` methods, real-world recipes | `configuration.md` |
+| Signed-session default, `path_prefix`, subdomain, header, custom resolvers, extractors, RMB, validation | `resolution-and-routing.md` |
 | Central vs. tenant models, Blueprint migrations, `for_each`, Artisan commands | `models-migrations-and-central.md` |
 | Queues, `laravel::context` logs, cache, `TenantedStorage`, events, `TempTenants` | `queues-cache-and-events.md` |
 | Inertia + React `<OrgSwitcher />` + Super-Admin inspection | `inertia-org-switcher.md` |
@@ -53,12 +53,12 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 7. **Pairing with LiteBucket (Stateless Cloud / Laravel Cloud):**
    - For durable SQLite on S3 / Cloudflare R2 / Laravel Cloud Object Storage, add `laravel-litebucket = "0.2"`, call `.with_litebucket()`, and call `t.litebucket()` (or `t.litebucket_from_env()` to keep local SQLite in dev/tests) inside `.with_tenancy_using(|t| ...)`.
 8. **PostgreSQL & MySQL:**
-   - Default to SQLite (`laravel-tenanted = "0.4"`).
+   - Default to SQLite (`laravel-tenanted = "0.5"`).
    - If the user requires Postgres, use `default-features = false, features = ["postgres"]` and lead with **schema-per-tenant on one database**: `postgres://user:pass@host:5432/myapp?options=-c%20search_path%3D%22tenant_{tenant}%22` (note quoted schema name so hyphenated slugs like `acme-corp` work). Use `.../tenant_{tenant}` only when logical DB-per-tenant on one server is required.
 
 ## 3. Canonical Setup Patterns
 
-### Zero-config subdomain tenancy (local development; add `.authorize_tenant(...)` via `.with_tenancy_using` before production)
+### 1-line production-ready starter (signed session `"tenant"` by default — no `.env` or wildcard DNS required)
 ```rust
 use laravel_tenanted::WithTenancy;
 
@@ -66,7 +66,8 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 
 laravel::Application::configure()
     .with_migrations(migrations())
-    .with_tenancy()
+    .with_auth(|auth, _| { auth.session::<laravel::model::Users<User>>(); })
+    .with_tenancy_policy(TenantPolicy::access)
     .with_routing(|routing, _| {
         routing.web(routes::web::routes).health("/up");
     })

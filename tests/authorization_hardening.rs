@@ -96,6 +96,13 @@ async fn production_refuses_to_boot_when_any_resolver_lacks_authorization() {
             .await,
             "custom resolver",
         );
+        assert_boot_refused(
+            boot_with(app_env, |t| {
+                t.path_prefix("/orgs");
+            })
+            .await,
+            "`/orgs/{tenant}` path prefix",
+        );
         // Signed sessions are not exempt: the stored org outlives a revoked membership.
         assert_boot_refused(
             boot_with(app_env, |t| {
@@ -106,7 +113,7 @@ async fn production_refuses_to_boot_when_any_resolver_lacks_authorization() {
         );
     }
 
-    // Zero-config `.with_tenancy()` resolves from the `X-Tenant-ID` header by default.
+    // Zero-config `.with_tenancy()` resolves from the signed session key `"tenant"` by default.
     let err = laravel::Application::configure()
         .replace_env(Env::default())
         .with_tenancy()
@@ -120,6 +127,10 @@ async fn production_refuses_to_boot_when_any_resolver_lacks_authorization() {
             Some(TenantedError::TenantAuthorizationNotConfigured { .. })
         )),
         "{err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("session key `tenant`"),
+        "expected default session key `tenant` in error: {err:#}"
     );
 
     // A plain `TenantedServiceProvider` is checked too (not just the `with_tenancy` builder).
@@ -161,6 +172,11 @@ async fn production_boots_once_authorization_or_an_explicit_opt_out_is_configure
     })
     .await
     .expect("session + trust_signed_session boots");
+    boot_with(None, |t| {
+        t.path_prefix("/orgs").allow_public_tenants();
+    })
+    .await
+    .expect("path_prefix + allow_public_tenants boots");
     // Queue/CLI-only apps resolve no tenant from requests, so there is nothing to authorize.
     boot_with(None, |t| {
         t.without_http_middleware();
@@ -174,6 +190,13 @@ async fn production_boots_once_authorization_or_an_explicit_opt_out_is_configure
         })
         .await,
         "`x-tenant-id` header",
+    );
+    assert_boot_refused(
+        boot_with(None, |t| {
+            t.path_prefix("/orgs").trust_signed_session();
+        })
+        .await,
+        "`/orgs/{tenant}` path prefix",
     );
 }
 
@@ -852,18 +875,180 @@ impl TenantPolicy {
 }
 
 #[tokio::test]
-async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_enumeration() {
+async fn with_tenancy_policy_defaults_to_signed_session_in_production_without_env_config() {
     let temp = TempTenants::new();
     let tpl = temp.config().url_template;
     let hits = Arc::new(AtomicUsize::new(0));
     let route_hits = Arc::clone(&hits);
 
-    // Zero-config 1-line `.with_tenancy_policy(TenantPolicy::access)` in APP_ENV=production with
-    // ONLY `APP_URL=https://app.example.com` (NO `TENANT_BASE_DOMAIN` set!).
+    // True 1-line `.with_tenancy_policy(TenantPolicy::access)` in APP_ENV=production with
+    // NO `TENANT_BASE_DOMAIN`, NO `TENANT_HEADER`, and NO `t.session(...)` — even when
+    // `APP_URL=https://app.example.com` is set!
     let app = laravel::Application::configure()
         .replace_env(Env::from_iter([
             ("APP_ENV", "production"),
             ("APP_URL", "https://app.example.com"),
+            ("TENANT_DATABASE_URL", tpl.as_str()),
+            ("TENANT_AUTO_CREATE", "true"),
+        ]))
+        .with_config(|cfg, _| cfg.app.key = Some(APP_KEY.into()))
+        .with_providers(|p| {
+            p.add(PolicyUsersProvider);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<PolicyUsers>();
+        })
+        .with_tenancy_policy(TenantPolicy::access)
+        .with_routing(move |routing, _| {
+            let hits = Arc::clone(&route_hits);
+            routing.web(move |r| {
+                r.get("/csrf", |session: laravel::session::Session| async move {
+                    Json(serde_json::json!({ "token": session.token() }))
+                });
+                r.post("/login-alice", |auth: laravel::auth::Auth<PolicyUser>| async move {
+                    auth.login(&PolicyUser::new(1, "acme", false)).await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({ "ok": true })))
+                });
+                r.post("/login-bob", |auth: laravel::auth::Auth<PolicyUser>| async move {
+                    auth.login(&PolicyUser::new(2, "beta", false)).await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({ "ok": true })))
+                });
+                r.post("/switch/{org}", |Params(org): Params<String>, req: Request| async move {
+                    let clean = laravel_tenanted::switch_tenant_session(&req, &org).await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({ "switched": clean })))
+                });
+                r.get("/whoami", move |tenant: Tenant| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let conn = laravel_tenanted::connection().await?;
+                        let _ = conn.table("sqlite_master").count().await?;
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({ "tenant": tenant })))
+                    }
+                });
+            });
+        })
+        .create();
+
+    app.boot()
+        .await
+        .expect("with_tenancy_policy must boot cleanly in APP_ENV=production with default session");
+
+    // Helper: fetch CSRF token + cookie jar, optionally login, and set `"tenant"` in the signed session.
+    let setup_session = |login_path: Option<&'static str>, org: &'static str| {
+        let app = &app;
+        async move {
+            let csrf = app
+                .get("/csrf")
+                .header("accept", "application/json")
+                .await;
+            csrf.assert_ok();
+            let mut token = csrf.json()["token"].as_str().unwrap().to_owned();
+            let mut jar = cookies(csrf.headers());
+
+            if let Some(path) = login_path {
+                let login = app
+                    .post(path)
+                    .header("cookie", &jar)
+                    .header("x-csrf-token", &token)
+                    .header("accept", "application/json")
+                    .await;
+                login.assert_ok();
+                let next_jar = cookies(login.headers());
+                if !next_jar.is_empty() {
+                    jar = next_jar;
+                }
+                let csrf2 = app
+                    .get("/csrf")
+                    .header("cookie", &jar)
+                    .header("accept", "application/json")
+                    .await;
+                csrf2.assert_ok();
+                token = csrf2.json()["token"].as_str().unwrap().to_owned();
+                let next_jar2 = cookies(csrf2.headers());
+                if !next_jar2.is_empty() {
+                    jar = next_jar2;
+                }
+            }
+
+            let sw = app
+                .post(format!("/switch/{org}"))
+                .header("cookie", &jar)
+                .header("x-csrf-token", &token)
+                .header("accept", "application/json")
+                .await;
+            sw.assert_ok();
+            let switched_jar = cookies(sw.headers());
+            if !switched_jar.is_empty() {
+                jar = switched_jar;
+            }
+            jar
+        }
+    };
+
+    // 1. Subdomain on APP_URL is NOT silently treated as a tenant resolver (no session -> 400 MissingTenant).
+    app.get("/whoami")
+        .header("host", "acme.app.example.com")
+        .header("accept", "application/json")
+        .await
+        .assert_status(400);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(!temp.tenant_db_path("acme").exists());
+
+    // 2. Guest with `"tenant" = "acme"` in signed session -> denied with 404 without opening DB.
+    let guest_jar = setup_session(None, "acme").await;
+    app.get("/whoami")
+        .header("cookie", &guest_jar)
+        .header("accept", "application/json")
+        .await
+        .assert_status(404);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(
+        !temp.tenant_db_path("acme").exists(),
+        "guest request must never open/create tenant DB"
+    );
+
+    // 3. Authenticated unauthorized member (bob, allowed=beta) with `"tenant" = "acme"` -> 404 without opening DB.
+    let bob_jar = setup_session(Some("/login-bob"), "acme").await;
+    app.get("/whoami")
+        .header("cookie", &bob_jar)
+        .header("accept", "application/json")
+        .await
+        .assert_status(404);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(
+        !temp.tenant_db_path("acme").exists(),
+        "unauthorized member must never open/create tenant DB"
+    );
+
+    // 4. Authenticated authorized member (alice, allowed=acme) with `"tenant" = "acme"` -> 200 and opens DB.
+    let alice_jar = setup_session(Some("/login-alice"), "acme").await;
+    app.get("/whoami")
+        .header("cookie", &alice_jar)
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(
+        temp.tenant_db_path("acme").exists(),
+        "authorized member should open tenant DB"
+    );
+}
+
+#[tokio::test]
+async fn env_vars_tenant_base_domain_and_tenant_header_override_default_session_resolver() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits = Arc::clone(&hits);
+
+    // 1. `TENANT_BASE_DOMAIN=app.example.com` auto-enables subdomain resolution + TrustHosts.
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_URL", "https://app.example.com"),
+            ("TENANT_BASE_DOMAIN", "app.example.com"),
             ("TENANT_DATABASE_URL", tpl.as_str()),
             ("TENANT_AUTO_CREATE", "true"),
         ]))
@@ -889,8 +1074,6 @@ async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_
                     let hits = Arc::clone(&hits);
                     async move {
                         hits.fetch_add(1, Ordering::SeqCst);
-                        // Execute a real query against the active tenant's DB so we prove the DB
-                        // is opened ONLY after policy authorization succeeds.
                         let conn = laravel_tenanted::connection().await?;
                         let _ = conn.table("sqlite_master").count().await?;
                         Ok::<_, laravel::Error>(Json(serde_json::json!({ "tenant": tenant })))
@@ -902,25 +1085,22 @@ async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_
 
     app.boot()
         .await
-        .expect("with_tenancy_policy must boot cleanly in APP_ENV=production with APP_URL");
+        .expect("with_tenancy_policy must boot cleanly in APP_ENV=production with TENANT_BASE_DOMAIN");
 
     let alice = PolicyUser::new(1, "acme", false);
     let bob = PolicyUser::new(2, "beta", false);
     let admin = PolicyUser::new(99, "", true);
 
-    // 1. Guest request -> 404 without hitting handler or opening tenant DB.
+    // Guest -> 404 without opening DB.
     app.get("/whoami")
         .header("host", "acme.app.example.com")
         .header("accept", "application/json")
         .await
         .assert_status(404);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    assert!(
-        !temp.tenant_db_path("acme").exists(),
-        "guest request must never open/create tenant DB"
-    );
+    assert!(!temp.tenant_db_path("acme").exists());
 
-    // 2. Authenticated unauthorized user -> 404 without hitting handler or opening tenant DB.
+    // Unauthorized user -> 404 without opening DB.
     app.get("/whoami")
         .header("host", "acme.app.example.com")
         .header("accept", "application/json")
@@ -928,12 +1108,9 @@ async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_
         .await
         .assert_status(404);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    assert!(
-        !temp.tenant_db_path("acme").exists(),
-        "unauthorized user must never open/create tenant DB"
-    );
+    assert!(!temp.tenant_db_path("acme").exists());
 
-    // 3. Authenticated authorized user -> 200 and enters tenant DB.
+    // Authorized user -> 200 and enters tenant DB.
     app.get("/whoami")
         .header("host", "acme.app.example.com")
         .header("accept", "application/json")
@@ -942,12 +1119,9 @@ async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_
         .assert_ok()
         .assert_json_path("tenant", "acme");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert!(
-        temp.tenant_db_path("acme").exists(),
-        "authorized user should open tenant DB"
-    );
+    assert!(temp.tenant_db_path("acme").exists());
 
-    // 4. Policy `before` super-admin hook works transparently too.
+    // Policy `before` super-admin hook works transparently too.
     app.get("/whoami")
         .header("host", "gamma.app.example.com")
         .header("accept", "application/json")
@@ -958,8 +1132,7 @@ async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(temp.tenant_db_path("gamma").exists());
 
-    // 5. Real cookie-backed session login (no `.acting_as`) works because `with_tenancy_policy`
-    //    runs after `StartSession` on the `web` middleware group!
+    // Real cookie-backed session login works on subdomain too.
     let csrf = app
         .get("/csrf")
         .header("host", "app.example.com")
@@ -988,7 +1161,6 @@ async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_
         .assert_json_path("tenant", "acme");
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    // Same logged-in session user hitting an unauthorized tenant gets 404 without opening DB.
     app.get("/whoami")
         .header("host", "secret.app.example.com")
         .header("cookie", &session_cookie)
@@ -997,6 +1169,242 @@ async fn with_tenancy_policy_boots_in_production_from_app_url_and_enforces_anti_
         .assert_status(404);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     assert!(!temp.tenant_db_path("secret").exists());
+
+    // 2. `TENANT_HEADER=X-Tenant-ID` (with no `TENANT_BASE_DOMAIN`) auto-enables header resolution.
+    let temp_hdr = TempTenants::new();
+    let tpl_hdr = temp_hdr.config().url_template;
+    let hdr_app = laravel::Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "production"),
+            ("TENANT_HEADER", "X-Tenant-ID"),
+            ("TENANT_DATABASE_URL", tpl_hdr.as_str()),
+            ("TENANT_AUTO_CREATE", "true"),
+        ]))
+        .with_config(|cfg, _| cfg.app.key = Some(APP_KEY.into()))
+        .with_providers(|p| {
+            p.add(PolicyUsersProvider);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<PolicyUsers>();
+        })
+        .with_tenancy_policy(TenantPolicy::access)
+        .with_routing(|routing, _| {
+            routing.web(|r| {
+                r.get("/whoami", |tenant: Tenant| async move {
+                    let conn = laravel_tenanted::connection().await?;
+                    let _ = conn.table("sqlite_master").count().await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({ "tenant": tenant })))
+                });
+            });
+        })
+        .create();
+
+    hdr_app
+        .boot()
+        .await
+        .expect("TENANT_HEADER app boots in production");
+
+    hdr_app
+        .get("/whoami")
+        .header("x-tenant-id", "acme")
+        .header("accept", "application/json")
+        .await
+        .assert_status(404);
+    assert!(!temp_hdr.tenant_db_path("acme").exists());
+
+    hdr_app
+        .get("/whoami")
+        .header("x-tenant-id", "acme")
+        .header("accept", "application/json")
+        .acting_as(&bob)
+        .await
+        .assert_status(404);
+    assert!(!temp_hdr.tenant_db_path("acme").exists());
+
+    hdr_app
+        .get("/whoami")
+        .header("x-tenant-id", "acme")
+        .header("accept", "application/json")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+    assert!(temp_hdr.tenant_db_path("acme").exists());
+}
+
+#[tokio::test]
+async fn path_prefix_resolver_enforces_policy_ignores_non_matching_and_rejects_traversal() {
+    let temp = TempTenants::new();
+    let tpl = temp.config().url_template;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits = Arc::clone(&hits);
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "production")]))
+        .with_config(|cfg, _| cfg.app.key = Some(APP_KEY.into()))
+        .with_providers(|p| {
+            p.add(PolicyUsersProvider);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<PolicyUsers>();
+        })
+        .with_tenancy_using(move |t| {
+            t.database(tpl)
+                .auto_create(true)
+                .path_prefix("/orgs")
+                .authorize_policy(TenantPolicy::access);
+        })
+        .with_routing(move |routing, _| {
+            let hits = Arc::clone(&route_hits);
+            routing.web(move |r| {
+                r.get("/login", || async {
+                    Json(serde_json::json!({ "page": "login", "tenant": laravel_tenanted::current() }))
+                });
+                r.get("/orgs", || async {
+                    Json(serde_json::json!({ "page": "orgs-index", "tenant": laravel_tenanted::current() }))
+                });
+                let hits_exact = Arc::clone(&hits);
+                r.get("/orgs/{org}", move |tenant: Tenant| {
+                    let hits = Arc::clone(&hits_exact);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "tenant": tenant }))
+                    }
+                });
+                r.get("/orgs/{org}/dashboard", move |tenant: Tenant| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let conn = laravel_tenanted::connection().await?;
+                        let _ = conn.table("sqlite_master").count().await?;
+                        Ok::<_, laravel::Error>(Json(serde_json::json!({ "tenant": tenant })))
+                    }
+                });
+            });
+        })
+        .create();
+
+    app.boot()
+        .await
+        .expect("path_prefix + authorize_policy must boot cleanly in production");
+
+    let alice = PolicyUser::new(1, "acme", false);
+    let bob = PolicyUser::new(2, "beta", false);
+
+    // 1. Non-matching routes (`/login`, `/orgs`) pass through untenanted.
+    app.get("/login")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("page", "login");
+    app.get("/orgs")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_json_path("page", "orgs-index");
+
+    // 2. Guest on `/orgs/acme/dashboard` -> 404 without opening DB.
+    app.get("/orgs/acme/dashboard")
+        .header("accept", "application/json")
+        .await
+        .assert_status(404);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(!temp.tenant_db_path("acme").exists());
+
+    // 3. Unauthorized member (bob) on `/orgs/acme/dashboard` -> 404 without opening DB.
+    app.get("/orgs/acme/dashboard")
+        .header("accept", "application/json")
+        .acting_as(&bob)
+        .await
+        .assert_status(404);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(!temp.tenant_db_path("acme").exists());
+
+    // 4. Authorized member (alice) on `/orgs/acme/dashboard` and `/orgs/acme` -> 200.
+    app.get("/orgs/acme/dashboard")
+        .header("accept", "application/json")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(temp.tenant_db_path("acme").exists());
+
+    app.get("/orgs/acme")
+        .header("accept", "application/json")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 5. Path traversal, encoded traversal, and reserved slugs hitting a tenant route -> 400 Bad Request
+    //    before entering the handler or opening any tenant DB.
+    for bad_path in [
+        "/orgs/../dashboard",
+        "/orgs/%2e%2e/dashboard",
+        "/orgs/..%2fsecret/dashboard",
+        "/orgs/acme..beta/dashboard",
+        "/orgs/admin/dashboard",
+    ] {
+        app.get(bad_path)
+            .header("accept", "application/json")
+            .acting_as(&alice)
+            .await
+            .assert_status(400);
+    }
+    // Unmatched empty-slug paths (`/orgs/`, `/orgs//dashboard`) fail closed (404 from router or 400
+    // if matched by a fallback/global middleware) and never reach tenant handlers.
+    for empty_slug_path in ["/orgs/", "/orgs//dashboard"] {
+        let res = app
+            .get(empty_slug_path)
+            .header("accept", "application/json")
+            .acting_as(&alice)
+            .await;
+        assert!(
+            res.status() == 400 || res.status() == 404,
+            "expected 400 or 404 for {empty_slug_path}, got {}",
+            res.status()
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 6. Parity: `TenantedServiceProvider::resolve_from_path_prefix("orgs/")` normalizes & boots.
+    let temp2 = TempTenants::new();
+    let cfg2 = temp2.config().auto_create(true);
+    let provider_app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "production")]))
+        .with_config(|cfg, _| cfg.app.key = Some(APP_KEY.into()))
+        .with_providers(move |p| {
+            p.add(PolicyUsersProvider);
+            p.add(
+                TenantedServiceProvider::new(cfg2.clone())
+                    .resolve_from_path_prefix("orgs/")
+                    .authorize_policy(TenantPolicy::access),
+            );
+        })
+        .with_auth(|auth, _| {
+            auth.session::<PolicyUsers>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|r| {
+                r.get("/orgs/{org}/dashboard", |tenant: Tenant| async move {
+                    Json(serde_json::json!({ "tenant": tenant }))
+                });
+            });
+        })
+        .create();
+    provider_app
+        .boot()
+        .await
+        .expect("TenantedServiceProvider::resolve_from_path_prefix boots in production");
+    provider_app
+        .get("/orgs/acme/dashboard")
+        .header("accept", "application/json")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
 }
 
 #[tokio::test]
@@ -1191,7 +1599,9 @@ async fn authorize_policy_supports_sync_async_result_access_and_guest_policies_w
         .with_routing(|routing, _| {
             routing.web(|r| {
                 r.get("/whoami", |tenant: Tenant| async move {
-                    Json(serde_json::json!({ "tenant": tenant }))
+                    let conn = laravel_tenanted::connection().await?;
+                    let _ = conn.table("sqlite_master").count().await?;
+                    Ok::<_, laravel::Error>(Json(serde_json::json!({ "tenant": tenant })))
                 });
             });
         })

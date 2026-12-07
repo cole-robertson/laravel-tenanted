@@ -3,17 +3,18 @@
 //! ```rust,ignore
 //! use laravel_tenanted::WithTenancy;
 //!
-//! // Production-ready in 1 line using a native `#[laravel::auth::policy]` method:
+//! // Production-ready in 1 line using a native `#[laravel::auth::policy]` method
+//! // (defaults to signed session `"tenant"`, zero `.env` or wildcard DNS required):
 //! laravel::Application::configure()
 //!     .with_auth(|auth, _| { auth.session::<laravel::model::Users<User>>(); })
 //!     .with_tenancy_policy(TenantPolicy::access)
 //!     .with_routing(...)
 //!     .run();
 //!
-//! // Zero-config (local dev): reads env vars / APP_URL inside ServiceProvider::config (after `.env`
-//! // loads), enables fail-closed `require_tenant()`, hardens Reverb, pins central DB for
-//! // queue/session/cache, registers `ResolveTenantMiddleware` + `TrustHosts`, sets up `"tenanted"`
-//! // cache, and registers all 5 `tenant:*` Artisan commands:
+//! // Zero-config (local dev): defaults to signed session `"tenant"` (or `TENANT_BASE_DOMAIN` /
+//! // `TENANT_HEADER` if set), enables fail-closed `require_tenant()`, hardens Reverb, pins
+//! // central DB for queue/session/cache, sets up `"tenanted"` cache, and registers all 5
+//! // `tenant:*` Artisan commands:
 //! laravel::Application::configure()
 //!     .with_tenancy()
 //!     .with_routing(...)
@@ -22,7 +23,7 @@
 //! // Or customize cleanly in a closure (exact sibling of `with_routing` / `with_middleware`):
 //! laravel::Application::configure()
 //!     .with_tenancy_using(|t| {
-//!         t.subdomain("myapp.com")
+//!         t.path_prefix("/orgs") // or t.session("tenant"), t.subdomain("myapp.com"), t.header("X-Tenant-ID")
 //!             .authorize_policy(TenantPolicy::access) // or .authorize_tenant(async |req, tenant| { ... })
 //!             .create_table("invoices", |table| {
 //!                 table.id();
@@ -59,8 +60,8 @@ use crate::provider::{
 /// overrides have loaded):
 /// - `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` (or `TENANT_DATABASE_URL`)
 /// - Fail-closed `require_tenant()` enabled by default (`auto_create = false` in all non-dev envs)
-/// - `ResolveTenantMiddleware` auto-wired (subdomain from `TENANT_BASE_DOMAIN` / `APP_URL`,
-///   ignoring `www`/`api`/`admin`, optional so public routes work)
+/// - `ResolveTenantMiddleware` auto-wired (signed session `"tenant"` by default on `web` + `api`,
+///   or `TENANT_BASE_DOMAIN` subdomain / `TENANT_HEADER` header when configured in `.env`)
 /// - Reverb hardened (`ClientEvents::None` + narrowed `allowed_origins`)
 /// - Central DB auto-pinned for `config.queue`, `config.session`, and `config.cache` DB drivers
 /// - `"tenanted"` cache store auto-registered (wrapping any configured external store) and set as
@@ -209,12 +210,13 @@ impl TenancyBuilder {
         self
     }
 
-    /// Resolve tenants from a signed Laravel session key (e.g. `"active_org"`), automatically
-    /// attaching to BOTH the `web` (after `StartSession`) and `api` middleware groups so `/api/*`
-    /// routes are not left unprotected!
+    /// Resolve tenants from a signed Laravel session key (e.g. `"tenant"` or `"active_org"`),
+    /// automatically attaching to BOTH the `web` (after `StartSession`) and `api` middleware
+    /// groups so `/api/*` routes are not left unprotected!
     ///
-    /// Pair with [`.authorize_tenant(...)`](Self::authorize_tenant) so membership is re-checked on
-    /// every request (revocation takes effect on the next request), or opt out explicitly with
+    /// Pair with [`.authorize_policy(...)`](Self::authorize_policy) or
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant) so membership is re-checked on every
+    /// request (revocation takes effect on the next request), or opt out explicitly with
     /// [`.trust_signed_session()`](Self::trust_signed_session).
     pub fn session(&mut self, session_key: impl Into<String>) -> &mut Self {
         self.middleware = Some(ResolveTenantMiddleware::from_session(session_key));
@@ -223,11 +225,28 @@ impl TenancyBuilder {
         self
     }
 
+    /// Resolve tenants from a URL path prefix (e.g. `"/orgs"` → `/orgs/{slug}` and
+    /// `/orgs/{slug}/...`), automatically attaching to BOTH the `web` (after `StartSession`) and
+    /// `api` middleware groups when still on the default global stack so session auth and API
+    /// guards run before `.authorize_policy(...)` / `.authorize_tenant(...)`.
+    ///
+    /// Normalizes leading and trailing slashes (`"/orgs"`, `"orgs"`, `"/orgs/"`), ignores
+    /// non-matching paths (e.g. `/login`, `/orgs`), rejects empty slugs with `400 Bad Request`,
+    /// and validates `{slug}` via [`crate::sanitize_tenant_id`].
+    pub fn path_prefix(&mut self, prefix: impl Into<String>) -> &mut Self {
+        self.middleware = Some(ResolveTenantMiddleware::from_path_prefix(prefix));
+        if self.middleware_target == MiddlewareTarget::Global {
+            self.middleware_target = MiddlewareTarget::WebAndApi;
+        }
+        self.env_overrides.middleware = true;
+        self
+    }
+
     /// Register a middleware-level tenant authorizer that runs on the central/landlord connection
     /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
     ///
-    /// Required for every resolver (`subdomain`, `header`, `resolve_tenant`, `from_env`, and
-    /// `session`) unless you explicitly opt out with
+    /// Required for every resolver (`session`, `path_prefix`, `subdomain`, `header`,
+    /// `resolve_tenant`, and `from_env`) unless you explicitly opt out with
     /// [`.allow_public_tenants()`](Self::allow_public_tenants) (or
     /// [`.trust_signed_session()`](Self::trust_signed_session) for `session`). Without one, the app
     /// refuses to boot in production/staging environments. Denials render `404 Not Found`.
@@ -715,8 +734,9 @@ pub trait WithTenancy {
     /// `laravel::auth::#[policy]` method for tenant authorization!
     ///
     /// Equivalent to `.with_tenancy_using(|t| { t.authorize_policy(ability); })`:
-    /// - Infers the subdomain base domain from `TENANT_BASE_DOMAIN` or `APP_URL` (no separate
-    ///   `TENANT_BASE_DOMAIN` needed when `APP_URL=https://app.example.com`)
+    /// - Resolves tenants from the signed Laravel session key `"tenant"` by default (no `.env`
+    ///   config or wildcard DNS required; switches automatically to subdomain or header resolution
+    ///   when `TENANT_BASE_DOMAIN` or `TENANT_HEADER` is set in `.env`)
     /// - Authorizes every tenant request via `request.can(ability, tenant)` on the central DB
     ///   BEFORE opening the tenant DB (denials & guests return `404 Not Found`)
     /// - Attaches `ResolveTenantMiddleware` to BOTH `web` (after `StartSession`) and `api`

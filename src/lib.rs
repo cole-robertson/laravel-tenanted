@@ -26,15 +26,15 @@
 //!     .run()
 //! ```
 //!
-//! Or customize your subdomain / session resolver and tenant tables inline with
-//! `.with_tenancy_using(|t| ...)` (no `Box::pin`, no manual provider/cache wiring):
+//! // Or customize your session / path_prefix / subdomain / header resolver and tenant tables
+//! // inline with `.with_tenancy_using(|t| ...)` (no `Box::pin`, no manual provider/cache wiring):
 //!
 //! ```rust,ignore
 //! use laravel_tenanted::WithTenancy;
 //!
 //! laravel::Application::configure()
 //!     .with_tenancy_using(|t| {
-//!         t.subdomain("myapp.com") // or t.session("active_org") for Inertia apps
+//!         t.path_prefix("/orgs") // or t.session("tenant"), t.subdomain("myapp.com"), t.header("X-Tenant-ID")
 //!             .authorize_policy(TenantPolicy::access) // or .authorize_tenant(async |req, tenant| { ... })
 //!             .create_table("invoices", |table| {
 //!                 table.id();

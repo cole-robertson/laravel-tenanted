@@ -1,12 +1,12 @@
 # Tenant Resolution, Authorization & Routing
 
-`laravel-tenanted` supports subdomain, HTTP header, signed-session, and custom closure resolution — with **fail-closed middleware-level tenant authorization**, automatic Web + API middleware group coverage, tenant-scoped WebSocket/broadcast channels, first-class `Tenant` / `Option<Tenant>` controller extractors, Route Model Binding, and per-tenant validation.
+`laravel-tenanted` defaults to **zero-config signed-session resolution (`"tenant"`)** — requiring no wildcard DNS and no `.env` changes — and provides 4 first-class 1-line resolvers (`t.session("tenant")`, `t.path_prefix("/orgs")`, `t.subdomain("yourapp.com")`, `t.header("X-Tenant-ID")`) plus custom closures, all with **fail-closed middleware-level tenant authorization**, automatic Web + API middleware group coverage, tenant-scoped WebSocket/broadcast channels, first-class `Tenant` / `Option<Tenant>` controller extractors, Route Model Binding, and per-tenant validation.
 
 ---
 
 ## Fail-Closed Middleware-Level Tenant Authorization
 
-Every resolver (`subdomain`, `header`, `resolve_tenant`, `from_env`, and `session`) picks the tenant from something the client sent, so `ResolveTenantMiddleware` requires one of:
+Every resolver (`session`, `path_prefix`, `subdomain`, `header`, `resolve_tenant`, and `from_env`) picks the tenant from something the client sent, so `ResolveTenantMiddleware` requires one of:
 
 1. **`.with_tenancy_policy(TenantPolicy::access)` / `.authorize_policy(TenantPolicy::access)`** (recommended for `laravel::auth` apps) — passes any native `#[laravel::auth::policy]` method (`(&User, &str)` or `(Option<&User>, &str)`, sync or async, returning `bool`, `Access`, or `laravel::Result` of either — zero turbofish). Runs `request.can(ability, tenant)` on the central/landlord connection BEFORE opening the target tenant's DB, maps any denial (including guests on `(&User, &str)` policies) to `404 Not Found` (anti-enumeration), and automatically attaches `ResolveTenantMiddleware` to both `web` (after `StartSession`) and `api` middleware groups.
 2. **`.authorize_tenant(...)`** (custom closure / non-`laravel::auth` guards) — runs AFTER `sanitize_tenant_id` and BEFORE `TenantManager::run`, executing on the **central/landlord connection** (`without_tenant`) so central auth/membership/token queries work cleanly even with `require_tenant(true)` armed. Unauthorized callers are rejected BEFORE the victim tenant's SQLite/LiteBucket database pool is ever opened or hydrated — even if a route handler forgets to add its own auth check. It runs on **every** request, including session-resolved ones, so revoking a membership takes effect on the user's next request.
@@ -133,60 +133,99 @@ report.assert_all_rejected(); // fails if any probe entered the tenant or did no
 
 ## Resolution Strategies
 
-### 1. Subdomain Resolution (`acme.myapp.com`)
+When no explicit resolver is called on `TenancyBuilder` (e.g. `.with_tenancy_policy(TenantPolicy::access)` or `.with_tenancy()`), `laravel-tenanted` picks the resolver in this order:
+
+1. `TENANT_BASE_DOMAIN` set → subdomain resolver (`<tenant>.<base_domain>`, plus `TENANT_HEADER` fallback if also set, and automatic `TrustHosts`)
+2. `TENANT_HEADER` set → HTTP header resolver (`ResolveTenantMiddleware::with_header(...)`)
+3. **Default (zero `.env`, no wildcard DNS)** → signed session resolver `ResolveTenantMiddleware::from_session("tenant")` (or `TENANT_SESSION_KEY` if set), attached to both `web` (after `StartSession`) and `api` middleware groups
+
+Or pick any of the 4 first-class 1-line resolvers explicitly inside `.with_tenancy_using(|t| ...)`:
+
+### 1. Signed Session Resolution — Default (`t.session("tenant")`)
+
+Ideal for SaaS apps with a sidebar organization/account switcher (including Inertia + React apps) and zero-DNS local or cloud deployments:
+
+```rust
+// Zero-config 1-liner (uses signed session key "tenant" automatically):
+laravel::Application::configure()
+    .with_auth(|auth, _| { auth.session::<laravel::model::Users<User>>(); })
+    .with_tenancy_policy(TenantPolicy::access)
+    .with_routing(...)
+    .run();
+
+// Or customize the session key:
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.session("active_org")
+            .central_connection("central")
+            .authorize_policy(TenantPolicy::access)
+            .auto_create(false);
+    })
+```
+
+`t.session(...)` (and the zero-config default `"tenant"`) automatically attaches `ResolveTenantMiddleware` to BOTH the **`web`** (running right after `StartSession`) and **`api`** middleware groups so `/api/*` routes are never left unprotected. Use `laravel_tenanted::switch_tenant_session(&req, &slug).await?` (which regenerates the session ID and CSRF token) to switch orgs, and `clear_tenant_session(&req).await?` to clear it. Public routes (`/login`, `/register`) pass through cleanly when the session key is absent. See the [Inertia + React Org Switcher Guide](inertia-org-switcher.md) for a full walkthrough.
+
+### 2. Path Prefix Resolution (`t.path_prefix("/orgs")`)
+
+Ideal for GitHub/Linear-style URLs (`/orgs/acme/dashboard`) with no wildcard DNS required:
+
+```rust
+laravel::Application::configure()
+    .with_tenancy_using(|t| {
+        t.path_prefix("/orgs")
+            .authorize_policy(TenantPolicy::access);
+    })
+```
+
+What `t.path_prefix("/orgs")` (or `ResolveTenantMiddleware::from_path_prefix("/orgs")` / `TenantedServiceProvider::resolve_from_path_prefix("/orgs")`) handles automatically:
+- Normalizes leading/trailing slashes (`"/orgs"`, `"orgs"`, `"/orgs/"` all match `/orgs/{slug}` and `/orgs/{slug}/...`).
+- Leaves non-matching paths (`/login`, `/register`, `/orgs`, `/orgsettings/...`) untenanted (`.optional()`).
+- Rejects empty slugs (`/orgs/`, `/orgs//dashboard`), traversal attempts (`/orgs/../secret`, `/orgs/%2e%2e/secret`), and reserved slugs (`/orgs/admin/...`) with `400 Bad Request` via `sanitize_tenant_id`.
+- Marked `TenantResolverTrust::UntrustedHttp` (fail-closed until `.authorize_policy(...)`, `.authorize_tenant(...)`, or `.allow_public_tenants()` is configured) and automatically attaches to both `web` and `api` middleware groups so auth/session runs first.
+
+### 3. Subdomain Resolution (`t.subdomain("yourapp.com")`)
 
 ```rust
 use laravel_tenanted::WithTenancy;
 
 laravel::Application::configure()
     .with_tenancy_using(|t| {
-        t.subdomain("myapp.com");
+        t.subdomain("yourapp.com")
+            .authorize_policy(TenantPolicy::access);
     })
 ```
 
 What this configures automatically:
-- Extracts `<tenant>` from `<tenant>.myapp.com` (case-insensitive, port-stripped, trailing FQDN dot stripped, HTTP/2 `:authority` aware, ignores `www`/`api`/`admin` by default).
+- Extracts `<tenant>` from `<tenant>.yourapp.com` (case-insensitive, port-stripped, trailing FQDN dot stripped, HTTP/2 `:authority` aware, ignores `www`/`api`/`admin` by default).
 - **Subdomain-only by default** — untrusted `X-Tenant-ID` headers on apex or ignored subdomains (`www`/`api`/`admin`) are ignored unless you explicitly opt in via `.with_header_fallback("x-tenant-id")`. Duplicate/non-ASCII headers and `Host`/URI `:authority` mismatches are rejected with `400 Bad Request`.
-- Automatically updates `laravel-rust`'s `TrustHosts` middleware to allow `myapp.com`, `*.myapp.com`, and the host from `APP_URL` (plus `localhost`/`127.0.0.1` in non-production environments only). Disable with `.without_auto_trust_hosts()` if you manage `TrustHosts` manually.
+- Automatically updates `laravel-rust`'s `TrustHosts` middleware to allow `yourapp.com`, `*.yourapp.com`, and the host from `APP_URL` (plus `localhost`/`127.0.0.1` in non-production environments only). Disable with `.without_auto_trust_hosts()` if you manage `TrustHosts` manually.
+- You can also enable subdomain resolution via `.env` without changing Rust code by setting `TENANT_BASE_DOMAIN=yourapp.com`.
 
 To customize ignored subdomains or explicitly opt in to an `X-Tenant-ID` header fallback (e.g. for local dev or trusted API gateways):
 
 ```rust
 laravel::Application::configure()
     .with_tenancy_using(|t| {
-        t.subdomain("myapp.com")
+        t.subdomain("yourapp.com")
             .ignore_subdomains(["www", "api", "admin", "status"])
-            .with_header_fallback("x-tenant-id");
+            .with_header_fallback("x-tenant-id")
+            .authorize_policy(TenantPolicy::access);
     })
 ```
 
-### 2. Header Resolution (`X-Tenant-ID` / `X-Workspace-ID`)
+### 4. Header Resolution (`t.header("X-Tenant-ID")`)
 
-Ideal for APIs, mobile clients, or internal microservices:
+Ideal for APIs, mobile clients, or internal microservices (or set `TENANT_HEADER=X-Tenant-ID` in `.env`):
 
 ```rust
 laravel::Application::configure()
     .with_tenancy_using(|t| {
-        t.header("x-tenant-id");
+        t.header("X-Tenant-ID")
+            .authorize_policy(TenantPolicy::access);
     })
 ```
 
-### 3. Signed Session Resolution (`t.session("active_org")`)
-
-Ideal for SaaS apps with a sidebar organization/account switcher (including Inertia + React apps):
-
-```rust
-laravel::Application::configure()
-    .with_tenancy_using(|t| {
-        t.session("active_org")
-            .central_connection("central")
-            .auto_create(false);
-    })
-```
-
-`t.session("active_org")` automatically attaches `ResolveTenantMiddleware` to the **`web` middleware group** (running right after `StartSession`) so it reads the active tenant from the encrypted Laravel session cookie. Public routes (`/login`, `/register`) pass through cleanly when the session key is absent. See the [Inertia + React Org Switcher Guide](inertia-org-switcher.md) for a full walkthrough including Super Admin org switching.
-
-### 4. Custom Resolver Closure (`resolve_tenant`)
+### 5. Custom Resolver Closure (`t.resolve_tenant(...)`)
 
 The direct Rust equivalent of `activerecord-tenanted`'s `tenant_resolver = ->(request) { ... }`. Return `Some(tenant_id)` for tenant requests, or `None` for public/marketing/health routes:
 
@@ -194,13 +233,10 @@ The direct Rust equivalent of `activerecord-tenanted`'s `tenant_resolver = ->(re
 laravel::Application::configure()
     .with_tenancy_using(|t| {
         t.resolve_tenant(|req| {
-            // Example: path-prefix tenancy (`/<tenant>/invoices`)
-            let first_segment = req.path().trim_start_matches('/').split('/').next()?;
-            if matches!(first_segment, "" | "health" | "signup" | "login") {
-                return None;
-            }
-            Some(first_segment.to_owned())
-        });
+            // Example: custom header or host map lookup
+            req.header("x-workspace-slug").map(str::to_owned)
+        })
+        .authorize_policy(TenantPolicy::access);
     })
 ```
 

@@ -13,7 +13,7 @@ const root = join(here, '..');
 const dist = join(here, 'dist');
 
 const SITE = 'https://tenanted.dev';
-const VERSION = '0.4.2';
+const VERSION = '0.5.0';
 const LINKS = {
   demo: 'https://demo.tenanted.dev/login',
   github: 'https://github.com/cole-robertson/laravel-tenanted',
@@ -341,9 +341,9 @@ ${topbar({ active: 'home' })}
     <div class="wrap showcase-grid">
       <div class="showcase-copy">
         <h2>One line to turn it on.<br>Zero lines in your models.</h2>
-        <p><code>.with_tenancy_policy(TenantPolicy::access)</code> wires the resolver, <code>TrustHosts</code>, native <code>#[policy]</code> tenant authorization, the fail-closed database guard, a tenant-prefixed cache store, and five <code>tenant:*</code> Artisan commands. Your controllers, models and Route Model Binding stay exactly as <code>laravel-rust</code> wrote them.</p>
+        <p><code>.with_tenancy_policy(TenantPolicy::access)</code> defaults to signed session resolution (no wildcard DNS or <code>.env</code> required), wires native <code>#[policy]</code> tenant authorization on <code>web</code> + <code>api</code>, arms the fail-closed database guard, sets up a tenant-prefixed cache store, and registers five <code>tenant:*</code> Artisan commands. Your controllers, models and Route Model Binding stay exactly as <code>laravel-rust</code> wrote them.</p>
         <ul class="checks">
-          <li>Subdomain, header, signed-session, or custom resolution</li>
+          <li>Signed-session default, plus 1-line <code>path_prefix</code>, <code>subdomain</code>, <code>header</code>, or custom resolution</li>
           <li><code>Tenant</code> and <code>Option&lt;Tenant&gt;</code> extractors</li>
           <li>Route Model Binding returns <code>404</code> across tenants</li>
         </ul>

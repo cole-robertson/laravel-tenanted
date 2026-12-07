@@ -96,6 +96,7 @@ pub(crate) struct TenantedRuntimeHandles {
 struct ResolvedTenancyState {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
+    middleware_target: MiddlewareTarget,
     auth_policy: TenantAuthPolicy,
 }
 
@@ -231,12 +232,25 @@ impl TenantedServiceProvider {
         self
     }
 
-    /// Resolve tenants from a signed Laravel session key (e.g. `"active_org"`), attaching to BOTH
-    /// `web` (after `StartSession`) and `api` middleware groups so `/api/*` routes are not left
-    /// unprotected.
+    /// Resolve tenants from a signed Laravel session key (e.g. `"tenant"` or `"active_org"`),
+    /// attaching to BOTH `web` (after `StartSession`) and `api` middleware groups so `/api/*`
+    /// routes are not left unprotected.
     pub fn resolve_from_session(mut self, session_key: impl Into<String>) -> Self {
         self.middleware = Some(ResolveTenantMiddleware::from_session(session_key));
         self.middleware_target = MiddlewareTarget::WebAndApi;
+        self.env_overrides.middleware = true;
+        self
+    }
+
+    /// Resolve tenants from a URL path prefix (e.g. `"/orgs"` → `/orgs/{slug}` and
+    /// `/orgs/{slug}/...`), attaching to BOTH `web` (after `StartSession`) and `api` middleware
+    /// groups when still on the default global stack so session auth and API guards run before
+    /// tenant authorization.
+    pub fn resolve_from_path_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.middleware = Some(ResolveTenantMiddleware::from_path_prefix(prefix));
+        if self.middleware_target == MiddlewareTarget::Global {
+            self.middleware_target = MiddlewareTarget::WebAndApi;
+        }
         self.env_overrides.middleware = true;
         self
     }
@@ -385,37 +399,47 @@ impl TenantedServiceProvider {
         Some(self.apply_auth_modifiers(mw))
     }
 
-    fn resolve_middleware_from_env(&self, config: &Config, env: &Env) -> Option<ResolveTenantMiddleware> {
+    fn resolve_middleware_from_env(
+        &self,
+        env: &Env,
+    ) -> (Option<ResolveTenantMiddleware>, MiddlewareTarget) {
         if !self.use_env_defaults || self.env_overrides.middleware {
-            return self.effective_middleware();
+            return (self.effective_middleware(), self.middleware_target);
         }
-        let explicit_header = env.get::<String>("TENANT_HEADER").map(|val| {
-            let trimmed = val.trim().to_ascii_lowercase();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        });
+        let explicit_header = env
+            .get::<String>("TENANT_HEADER")
+            .map(|val| val.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let base_domain = env
             .get::<String>("TENANT_BASE_DOMAIN")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| infer_base_domain_from_url(&config.app.url));
+            .map(|val| val.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
-        let mut mw = match base_domain {
-            Some(domain) => {
-                let mut m = ResolveTenantMiddleware::with_subdomain(domain)
-                    .ignore_subdomains(["www", "api", "admin"])
-                    .optional();
-                if let Some(opt_h) = explicit_header {
-                    m.header_name = opt_h;
-                }
-                m
+        let (mut mw, target) = if let Some(domain) = base_domain {
+            let mut m = ResolveTenantMiddleware::with_subdomain(domain)
+                .ignore_subdomains(["www", "api", "admin"])
+                .optional();
+            if let Some(h) = explicit_header {
+                m = m.with_header_fallback(h);
             }
-            None => match explicit_header.unwrap_or_else(|| Some("x-tenant-id".into())) {
-                Some(h) => ResolveTenantMiddleware::with_header(h).optional(),
-                None => ResolveTenantMiddleware::default().subdomain_only().optional(),
-            },
+            (m, self.middleware_target)
+        } else if let Some(header) = explicit_header {
+            (
+                ResolveTenantMiddleware::with_header(header).optional(),
+                self.middleware_target,
+            )
+        } else {
+            let session_key = env
+                .get::<String>("TENANT_SESSION_KEY")
+                .map(|val| val.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "tenant".into());
+            let target = if self.middleware_target == MiddlewareTarget::Global {
+                MiddlewareTarget::WebAndApi
+            } else {
+                self.middleware_target
+            };
+            (ResolveTenantMiddleware::from_session(session_key), target)
         };
 
         if let Some(ref hf) = self.env_overrides.header_fallback {
@@ -428,7 +452,7 @@ impl TenantedServiceProvider {
             mw = mw.required();
         }
 
-        Some(self.apply_auth_modifiers(mw))
+        (Some(self.apply_auth_modifiers(mw)), target)
     }
 
     fn resolve_config_from_env(&self, env: &Env) -> TenantConfig {
@@ -743,7 +767,7 @@ pub(crate) fn configure_tenanted_cache(
 impl ServiceProvider for TenantedServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         let resolved_cfg = self.resolve_config_from_env(env);
-        let resolved_mw = self.resolve_middleware_from_env(config, env);
+        let (resolved_mw, resolved_target) = self.resolve_middleware_from_env(env);
         let auth_policy = self.auth_policy_for(resolved_mw.as_ref());
 
         // 1. Auto-pin central/landlord DB connection on queue, session, and database cache configs.
@@ -800,13 +824,14 @@ impl ServiceProvider for TenantedServiceProvider {
             wrapped_cache_stores,
             auto_central_cache_store,
             auto_landlord_cache_store,
-            middleware_target: self.middleware_target,
+            middleware_target: resolved_target,
             has_middleware: resolved_mw.is_some(),
         });
 
         config.set(ResolvedTenancyState {
             config: resolved_cfg,
             middleware: resolved_mw,
+            middleware_target: resolved_target,
             auth_policy,
         });
     }
@@ -822,6 +847,7 @@ impl ServiceProvider for TenantedServiceProvider {
                 ResolvedTenancyState {
                     config: self.config.clone(),
                     middleware: mw,
+                    middleware_target: self.middleware_target,
                     auth_policy,
                 }
             });
@@ -855,7 +881,7 @@ impl ServiceProvider for TenantedServiceProvider {
             // Always register `TenantedBroadcastMiddleware` AFTER `ResolveTenantMiddleware` so it
             // sees the active tenant on `POST /broadcasting/auth` (enforcing fail-closed channel
             // scoping AND rewriting presence `user_id` to `"{tenant}:{raw_id}"`).
-            match self.middleware_target {
+            match resolved.middleware_target {
                 MiddlewareTarget::Global => {
                     app.middleware().append(mw);
                     app.middleware().append(TenantedBroadcastMiddleware);

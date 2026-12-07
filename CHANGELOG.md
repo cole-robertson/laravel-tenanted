@@ -2,6 +2,23 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.5.0] - 2026-12-07
+
+### Breaking Changes
+- **Signed session is now the zero-config default HTTP tenant resolver** (replacing `APP_URL`-inferred subdomains):
+  - When no explicit resolver (`session`, `path_prefix`, `subdomain`, `header`, `resolve_tenant`, `middleware`) is configured on `TenancyBuilder` / `TenantedServiceProvider`, env resolution now follows:
+    1. `TENANT_BASE_DOMAIN` (non-empty) → subdomain resolver (`<tenant>.<base_domain>`, optional `TENANT_HEADER` fallback if also set, plus automatic `TrustHosts`).
+    2. `TENANT_HEADER` (non-empty) → header resolver (`ResolveTenantMiddleware::with_header`).
+    3. Otherwise (zero-config default) → signed session resolver `ResolveTenantMiddleware::from_session("tenant")` (or `TENANT_SESSION_KEY` if set), automatically attached to both `web` (after `StartSession`) and `api` middleware groups — requiring **no wildcard DNS and no `.env` changes**.
+  - Reverb origin hardening (`allowed_origins`) continues to use `TENANT_BASE_DOMAIN` or `APP_URL`.
+  - Fail-closed authorization is unchanged: `from_session("tenant")` still requires `.with_tenancy_policy(...)` / `.authorize_policy(...)` / `.authorize_tenant(...)` (or explicit `.trust_signed_session()` / `.allow_public_tenants()`) in `APP_ENV=production`. `Application::configure().with_tenancy_policy(TenantPolicy::access)` is now a true 1-line, zero-`.env`, session-backed, fail-closed starter setup.
+  - Apps previously relying on `APP_URL` implicitly enabling subdomain tenancy should either set `TENANT_BASE_DOMAIN=yourapp.com` or call `t.subdomain("yourapp.com")`.
+
+### Added
+- **First-class URL path-prefix tenant resolver (`path_prefix`)**:
+  - Added `ResolveTenantMiddleware::from_path_prefix(prefix)`, `TenancyBuilder::path_prefix(prefix)`, and `TenantedServiceProvider::resolve_from_path_prefix(prefix)` (e.g. `t.path_prefix("/orgs")`).
+  - Normalizes leading/trailing slashes (`"/orgs"`, `"orgs"`, `"/orgs/"` → matches `/orgs/{slug}` and `/orgs/{slug}/...`), ignores non-matching paths like `/login` or `/orgs`, rejects empty slugs and traversal/reserved slugs with `400 Bad Request`, marks the resolver `TenantResolverTrust::UntrustedHttp` (fail-closed until authorized or opted out), and attaches to both `web` and `api` middleware groups by default.
+
 ## [0.4.2] - 2026-12-07
 
 ### Added

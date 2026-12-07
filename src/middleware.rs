@@ -1,8 +1,8 @@
 //! First-class `laravel::http::Middleware` resolving and authorizing a customer's tenant per HTTP
 //! request BEFORE entering [`crate::TenantManager::run`].
 //!
-//! Every tenant resolver (`subdomain`, `header`, `custom` / `resolve_tenant`, `from_env`, and
-//! `session`) **fails closed** with [`TenantedError::MissingTenantAuthorizer`] (`500`) until you
+//! Every tenant resolver (`session`, `path_prefix`, `subdomain`, `header`, `custom` /
+//! `resolve_tenant`, and `from_env`) **fails closed** with [`TenantedError::MissingTenantAuthorizer`] (`500`) until you
 //! either:
 //! - configure `.authorize_policy(TenantPolicy::access)` (native `laravel::auth::#[policy]`
 //!   method) or `.authorize_tenant(...)` (runs on the central/landlord connection BEFORE opening
@@ -294,15 +294,16 @@ impl std::fmt::Debug for TenantAuthPolicy {
     }
 }
 
-/// Native `laravel::http::Middleware` that resolves the active tenant from a request header,
-/// subdomain, signed session, or custom closure, validates and authorizes it BEFORE opening the
-/// tenant database, and executes downstream handlers inside `TenantManager::run` (so
-/// `Model::query()`, `create!(...)`, `db::table(...)`, `laravel::cache`, `laravel::queue`, and
-/// structured logs are all automatically tenant-scoped).
+/// Native `laravel::http::Middleware` that resolves the active tenant from a signed session,
+/// URL path prefix, subdomain, request header, or custom closure, validates and authorizes it
+/// BEFORE opening the tenant database, and executes downstream handlers inside
+/// `TenantManager::run` (so `Model::query()`, `create!(...)`, `db::table(...)`, `db::query!(...)`,
+/// `laravel::cache`, `laravel::queue`, and structured logs are all automatically tenant-scoped).
 #[derive(Clone)]
 pub struct ResolveTenantMiddleware {
     pub header_name: Option<String>,
     pub base_domain: Option<String>,
+    pub path_prefix: Option<String>,
     pub ignored_subdomains: Vec<String>,
     pub required: bool,
     custom_resolver: Option<RequestTenantResolver>,
@@ -318,6 +319,7 @@ impl std::fmt::Debug for ResolveTenantMiddleware {
         f.debug_struct("ResolveTenantMiddleware")
             .field("header_name", &self.header_name)
             .field("base_domain", &self.base_domain)
+            .field("path_prefix", &self.path_prefix)
             .field("ignored_subdomains", &self.ignored_subdomains)
             .field("required", &self.required)
             .field("has_custom_resolver", &self.custom_resolver.is_some())
@@ -335,6 +337,7 @@ impl Default for ResolveTenantMiddleware {
         Self {
             header_name: Some("x-tenant-id".into()),
             base_domain: None,
+            path_prefix: None,
             ignored_subdomains: vec!["www".into()],
             required: true,
             custom_resolver: None,
@@ -399,6 +402,7 @@ impl ResolveTenantMiddleware {
         Self {
             header_name: None,
             base_domain: None,
+            path_prefix: None,
             ignored_subdomains: Vec::new(),
             required: false,
             custom_resolver: Some(Arc::new(move |req| {
@@ -406,6 +410,34 @@ impl ResolveTenantMiddleware {
             })),
             trust: TenantResolverTrust::SignedSession,
             signed_session_key: Some(key),
+            authorizer: None,
+            allow_public_tenants: false,
+            trust_signed_session: false,
+        }
+    }
+
+    /// Resolve tenant from a URL path prefix (e.g. `"/orgs"` → `/orgs/{slug}` and
+    /// `/orgs/{slug}/...`).
+    ///
+    /// Normalizes leading and trailing slashes (`"/orgs"`, `"orgs"`, and `"/orgs/"` are
+    /// equivalent), leaves non-matching paths (such as `/login`, `/orgs`, or `/orgsettings/...`)
+    /// untenanted via `.optional()`, rejects empty slugs (`/orgs/`, `/orgs//dashboard`) with
+    /// `400 Bad Request`, and validates `{slug}` via [`sanitize_tenant_id`].
+    ///
+    /// Marked [`TenantResolverTrust::UntrustedHttp`] — chain
+    /// [`.authorize_policy(...)`](Self::authorize_policy) or
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant) (or
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants) for public multi-tenant apps).
+    pub fn from_path_prefix(prefix: impl Into<String>) -> Self {
+        Self {
+            header_name: None,
+            base_domain: None,
+            path_prefix: Some(normalize_path_prefix(&prefix.into())),
+            ignored_subdomains: Vec::new(),
+            required: false,
+            custom_resolver: None,
+            trust: TenantResolverTrust::UntrustedHttp,
+            signed_session_key: None,
             authorizer: None,
             allow_public_tenants: false,
             trust_signed_session: false,
@@ -424,6 +456,7 @@ impl ResolveTenantMiddleware {
         Self {
             header_name: None,
             base_domain: None,
+            path_prefix: None,
             ignored_subdomains: Vec::new(),
             required: true,
             custom_resolver: Some(Arc::new(resolver)),
@@ -529,6 +562,14 @@ impl ResolveTenantMiddleware {
         if let Some(ref key) = self.signed_session_key {
             return format!("the session key `{key}`");
         }
+        if let Some(ref prefix) = self.path_prefix {
+            let display = if prefix == "/" {
+                "/{tenant}".to_owned()
+            } else {
+                format!("{prefix}/{{tenant}}")
+            };
+            return format!("the `{display}` path prefix");
+        }
         if self.custom_resolver.is_some() {
             return "a custom resolver (request path/headers)".into();
         }
@@ -624,6 +665,10 @@ impl ResolveTenantMiddleware {
             return Ok(custom(request).filter(|s| !s.trim().is_empty()));
         }
 
+        if let Some(ref prefix) = self.path_prefix {
+            return extract_path_prefix_tenant(request.uri().path(), prefix);
+        }
+
         // 1. Extract `Host` safely (reject duplicate or non-ASCII `Host` headers; reject
         //    Host/URI-authority mismatches to block host-smuggling attacks; fall back to HTTP/2
         //    `:authority` on the request URI when no `Host` header is present).
@@ -698,6 +743,52 @@ impl ResolveTenantMiddleware {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned))
     }
+}
+
+fn normalize_path_prefix(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn extract_path_prefix_tenant(
+    path: &str,
+    normalized_prefix: &str,
+) -> Result<Option<String>, TenantedError> {
+    if normalized_prefix == "/" {
+        if path == "/" {
+            return Ok(None);
+        }
+        let Some(rest) = path.strip_prefix('/') else {
+            return Ok(None);
+        };
+        let slug = rest.split('/').next().unwrap_or("");
+        if slug.trim().is_empty() {
+            return Err(TenantedError::InvalidTenantId {
+                raw: slug.to_owned(),
+                reason: "empty tenant slug in path prefix".into(),
+            });
+        }
+        return Ok(Some(slug.to_owned()));
+    }
+
+    let Some(after_prefix) = path.strip_prefix(normalized_prefix) else {
+        return Ok(None);
+    };
+    let Some(rest) = after_prefix.strip_prefix('/') else {
+        return Ok(None);
+    };
+    let slug = rest.split('/').next().unwrap_or("");
+    if slug.trim().is_empty() {
+        return Err(TenantedError::InvalidTenantId {
+            raw: slug.to_owned(),
+            reason: "empty tenant slug in path prefix".into(),
+        });
+    }
+    Ok(Some(slug.to_owned()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -956,5 +1047,65 @@ mod tests {
             normalize_authority("evil.app.com.:443"),
             normalize_authority("acme.app.com:443")
         );
+    }
+
+    #[test]
+    fn path_prefix_normalizes_and_extracts_or_rejects_empty_slugs() {
+        assert_eq!(normalize_path_prefix("/orgs"), "/orgs");
+        assert_eq!(normalize_path_prefix("orgs"), "/orgs");
+        assert_eq!(normalize_path_prefix("/orgs/"), "/orgs");
+        assert_eq!(normalize_path_prefix(" /api/v1/orgs/ "), "/api/v1/orgs");
+        assert_eq!(normalize_path_prefix("/"), "/");
+        assert_eq!(normalize_path_prefix(""), "/");
+
+        // Matches `/orgs/{slug}` and `/orgs/{slug}/...`
+        assert_eq!(
+            extract_path_prefix_tenant("/orgs/acme", "/orgs").unwrap(),
+            Some("acme".into())
+        );
+        assert_eq!(
+            extract_path_prefix_tenant("/orgs/acme/", "/orgs").unwrap(),
+            Some("acme".into())
+        );
+        assert_eq!(
+            extract_path_prefix_tenant("/orgs/acme/dashboard", "/orgs").unwrap(),
+            Some("acme".into())
+        );
+
+        // Ignores non-matching paths and exact prefix without trailing slash
+        assert_eq!(extract_path_prefix_tenant("/login", "/orgs").unwrap(), None);
+        assert_eq!(extract_path_prefix_tenant("/orgs", "/orgs").unwrap(), None);
+        assert_eq!(
+            extract_path_prefix_tenant("/orgsettings/acme", "/orgs").unwrap(),
+            None
+        );
+
+        // Rejects empty slugs
+        assert!(matches!(
+            extract_path_prefix_tenant("/orgs/", "/orgs"),
+            Err(TenantedError::InvalidTenantId { .. })
+        ));
+        assert!(matches!(
+            extract_path_prefix_tenant("/orgs//dashboard", "/orgs"),
+            Err(TenantedError::InvalidTenantId { .. })
+        ));
+
+        // Returns raw traversal segment so `sanitize_tenant_id` rejects it with 400
+        assert_eq!(
+            extract_path_prefix_tenant("/orgs/../secret", "/orgs").unwrap(),
+            Some("..".into())
+        );
+        assert_eq!(
+            extract_path_prefix_tenant("/orgs/%2e%2e/secret", "/orgs").unwrap(),
+            Some("%2e%2e".into())
+        );
+
+        // Middleware constructor sets UntrustedHttp and optional
+        let mw = ResolveTenantMiddleware::from_path_prefix("orgs/");
+        assert_eq!(mw.path_prefix.as_deref(), Some("/orgs"));
+        assert_eq!(mw.trust(), TenantResolverTrust::UntrustedHttp);
+        assert!(!mw.required);
+        assert!(mw.requires_authorizer());
+        assert_eq!(mw.resolver_description(), "the `/orgs/{tenant}` path prefix");
     }
 }

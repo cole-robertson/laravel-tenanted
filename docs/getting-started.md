@@ -64,19 +64,19 @@ Incoming Request (acme.myapp.com)
 ```toml
 # Cargo.toml (SQLite default)
 [dependencies]
-laravel-tenanted = "0.4"
+laravel-tenanted = "0.5"
 ```
 
 If your app uses PostgreSQL or MySQL and does not need SQLite:
 
 ```toml
 [dependencies]
-laravel-tenanted = { version = "0.4", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.5", default-features = false, features = ["postgres"] }
 ```
 
 ### 2. Enable Tenancy in 1 Line
 
-Import `WithTenancy` and pass a native `#[laravel::auth::policy]` method to `.with_tenancy_policy(TenantPolicy::access)` right on `laravel::Application::configure()` — the exact same fluent style as `.with_routing(...)` and `.with_middleware(...)`:
+Import `WithTenancy` and pass a native `#[laravel::auth::policy]` method to `.with_tenancy_policy(TenantPolicy::access)` right on `laravel::Application::configure()`. By default it resolves tenants from the signed Laravel session key `"tenant"` (**no `.env` config or wildcard DNS required**), authorizes every request on the central DB before opening the tenant DB, and attaches to both `web` and `api` middleware groups:
 
 ```rust
 use laravel::auth::policy;
@@ -102,14 +102,14 @@ laravel::Application::configure()
     .run()
 ```
 
-Or customize your subdomain / session resolver and tenant tables inline with `.with_tenancy_using(|t| ...)` (or `.with_tenancy()` for zero-config local dev):
+Or pick any of the 4 first-class 1-line resolvers (`t.session("tenant")`, `t.path_prefix("/orgs")`, `t.subdomain("yourapp.com")`, `t.header("X-Tenant-ID")`) and define tenant tables inline with `.with_tenancy_using(|t| ...)` (or `.with_tenancy()` for local dev):
 
 ```rust
 use laravel_tenanted::WithTenancy;
 
 laravel::Application::configure()
     .with_tenancy_using(|t| {
-        t.subdomain("myapp.com")
+        t.path_prefix("/orgs") // or t.session("tenant"), t.subdomain("yourapp.com"), t.header("X-Tenant-ID")
             .auto_create(false) // reject unknown tenants with 404
             // Required in production: who may enter `tenant`? (denials are 404 too)
             .authorize_policy(TenantPolicy::access) // or .authorize_tenant(async |req, tenant| { ... })
@@ -124,10 +124,10 @@ laravel::Application::configure()
 ```
 
 With `.with_tenancy_policy(...)` / `.with_tenancy()` / `.with_tenancy_using(...)`, `laravel-tenanted` automatically wires:
+- **Zero-config signed-session resolver (`"tenant"`)** on both `web` (after `StartSession`) and `api` middleware groups — no wildcard DNS needed! Switch via `.env` (`TENANT_BASE_DOMAIN=yourapp.com` for subdomains + `TrustHosts`, or `TENANT_HEADER=X-Tenant-ID` for headers) or in code (`t.path_prefix("/orgs")`, `t.subdomain("yourapp.com")`, `t.header("X-Tenant-ID")`, `t.session("active_org")`).
 - **Database template & pool limits** from env vars (defaulting to `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc`, `max_open_tenants = 64`, `max_connections_per_tenant = 4`)
 - **Fail-closed mode (`require_tenant`)** enabled by default so accidental queries outside a tenant scope fail loudly instead of leaking data
-- **Fail-closed tenant authorization** — `.with_tenancy_policy(TenantPolicy::access)` / `.authorize_policy(...)` runs `req.can(ability, tenant)` on the central DB before opening the tenant DB and automatically attaches `ResolveTenantMiddleware` to both `web` (after `StartSession`) and `api` middleware groups so it boots cleanly in `APP_ENV=production`. Without `.authorize_policy(...)` / `.authorize_tenant(...)` (or an explicit `.allow_public_tenants()`), the app refuses to boot with `APP_ENV=production` (laravel-rust's default) and refuses tenant requests with `500` elsewhere.
-- **`ResolveTenantMiddleware` + `TrustHosts`** auto-configured from `TENANT_BASE_DOMAIN` / `APP_URL` (ignoring `www`, `api`, `admin`), strictly subdomain-only by default so untrusted `X-Tenant-ID` headers on apex/ignored subdomains are ignored (call `.with_header_fallback("x-tenant-id")` or set `TENANT_HEADER=x-tenant-id` to opt in)
+- **Fail-closed tenant authorization** — `.with_tenancy_policy(TenantPolicy::access)` / `.authorize_policy(...)` runs `req.can(ability, tenant)` on the central DB before opening the tenant DB and automatically attaches `ResolveTenantMiddleware` to both `web` (after `StartSession`) and `api` middleware groups so it boots cleanly in `APP_ENV=production`. Without `.authorize_policy(...)` / `.authorize_tenant(...)` (or an explicit `.allow_public_tenants()` / `.trust_signed_session()`), the app refuses to boot with `APP_ENV=production` (laravel-rust's default) and refuses tenant requests with `500` elsewhere.
 - **Tenant-isolated `"tenanted"` cache store** registered and set as the default cache store (opt out with `.keep_default_cache()` or `.without_tenanted_cache()`)
 - **All 5 `tenant:*` Artisan commands** (`tenant:create`, `tenant:list`, `tenant:migrate`, `tenant:evict`, `tenant:delete`)
 
@@ -136,8 +136,9 @@ With `.with_tenancy_policy(...)` / `.with_tenancy()` / `.with_tenancy_using(...)
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TENANT_DATABASE_URL` | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | URL template containing `{tenant}` (also reads `TENANT_DATABASE_URL_TEMPLATE`) |
-| `TENANT_BASE_DOMAIN` | Inferred from `APP_URL` | Subdomain base host (e.g. `myapp.com` → `acme.myapp.com`) |
-| `TENANT_HEADER` | `x-tenant-id` | Header fallback name (set empty to disable) |
+| `TENANT_SESSION_KEY` | `tenant` | Signed Laravel session key used by the zero-config default resolver (when `TENANT_BASE_DOMAIN` and `TENANT_HEADER` are unset) |
+| `TENANT_BASE_DOMAIN` | *(unset)* | Set to enable automatic subdomain resolution (e.g. `yourapp.com` → `acme.yourapp.com`) + `TrustHosts` |
+| `TENANT_HEADER` | *(unset)* | Set to enable HTTP header resolution (e.g. `X-Tenant-ID`), or as a header fallback alongside `TENANT_BASE_DOMAIN` |
 | `TENANT_AUTO_CREATE` | `false` in `APP_ENV=production`, `true` locally | `false` rejects unknown tenants with `404` |
 | `TENANT_REQUIRE` | `true` | Fail closed on queries outside a tenant scope |
 | `TENANT_MAX_OPEN` | `64` | LRU cap on open tenant pools in RAM |
