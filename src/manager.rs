@@ -218,6 +218,7 @@ pub struct TenantManager {
     tenant_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     cache_epochs: Arc<TenantCacheEpochs>,
     auth_policy: TenantAuthPolicy,
+    scope_entries: std::sync::atomic::AtomicU64,
 }
 
 impl TenantManager {
@@ -260,6 +261,7 @@ impl TenantManager {
             tenant_locks: Mutex::new(HashMap::new()),
             cache_epochs,
             auth_policy,
+            scope_entries: std::sync::atomic::AtomicU64::new(0),
         };
 
         if mgr.config.require_tenant {
@@ -281,11 +283,12 @@ impl TenantManager {
     /// - Returns `Ok(None)` when authorized to proceed.
     /// - Returns `Ok(Some(response))` when the authorizer short-circuited with a custom response
     ///   (e.g. a redirect to `/login`).
-    /// - Returns `Err(TenantedError::UnauthorizedTenant)` (`403`) when denied (or when a
-    ///   signed-session app receives a channel/request targeting a different tenant than the
-    ///   active session).
+    /// - Returns `Err(TenantedError::UnauthorizedTenant)` (`404`, indistinguishable from a missing
+    ///   tenant) when denied (or when a `.trust_signed_session()` app receives a channel/request
+    ///   targeting a different tenant than the active session).
     /// - Returns `Err(TenantedError::MissingTenantAuthorizer)` (`500`) when neither
-    ///   `.authorize_tenant(...)`, `.session(...)`, nor `.allow_public_tenants()` was configured.
+    ///   `.authorize_tenant(...)`, `.allow_public_tenants()`, nor (for session resolvers)
+    ///   `.trust_signed_session()` was configured.
     /// - Returns `Err(TenantedError::InvalidTenantId)` (`400`) when `tenant` fails validation.
     pub async fn authorize_request(
         &self,
@@ -306,7 +309,9 @@ impl TenantManager {
             };
         }
 
-        if let Some(ref session_key) = self.auth_policy.signed_session_key {
+        if let Some(ref session_key) = self.auth_policy.signed_session_key
+            && self.auth_policy.trust_signed_session
+        {
             let session_tid = request
                 .session()
                 .ok()
@@ -323,6 +328,13 @@ impl TenantManager {
         }
 
         Err(TenantedError::MissingTenantAuthorizer { tenant: tid }.into())
+    }
+
+    /// Number of times [`Self::run`] has been asked to enter a tenant scope (used by
+    /// [`crate::testing::TenantIsolationAudit`] to tell an authorization `404` from a request that
+    /// entered the tenant and then 404'd on a missing record).
+    pub(crate) fn scope_entries(&self) -> u64 {
+        self.scope_entries.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn cache_epochs(&self) -> Arc<TenantCacheEpochs> {
@@ -435,6 +447,8 @@ impl TenantManager {
     {
         let clean = sanitize_tenant_id(tenant_id)?;
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
+        self.scope_entries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // Ensure connection is open, migrated, and pinned in-flight before executing `fut`.
         let pin = self.acquire_pinned_connection(&clean).await?;

@@ -18,11 +18,12 @@ Add `.with_tenancy_using(...)` directly on `Application::configure()` in `src/ap
 
 ```rust
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::Request;
 use laravel::{Application, inertia, model};
 use laravel_tenanted::WithTenancy;
 
 use crate::http::middleware::HandleInertiaRequests;
-use crate::models::User;
+use crate::models::{Organization, OrganizationMembership, User};
 use crate::routes;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -37,6 +38,28 @@ pub fn configure() -> ApplicationBuilder {
         .with_tenancy_using(|t| {
             t.session("active_org")
                 .central_connection("central")
+                // Re-checked on every request: removing a membership locks the user out of that
+                // org on their next request, even though their session still names it.
+                .authorize_tenant(async |req: &Request, org: &str| {
+                    let Some(user) = req.user::<User>().await? else {
+                        return Ok(false);
+                    };
+                    if user.is_super_admin {
+                        return Ok(true);
+                    }
+                    let Some(org) = Organization::query()
+                        .filter(Organization::slug.eq(org))
+                        .first()
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    OrganizationMembership::query()
+                        .filter(OrganizationMembership::user_id.eq(user.id))
+                        .filter(OrganizationMembership::organization_id.eq(org.id))
+                        .exists()
+                        .await
+                })
                 .auto_create(false)
                 .allow_untenanted_cache() // lets /login rate limiting run outside a tenant scope
                 .cleanup_storage_disk("local")

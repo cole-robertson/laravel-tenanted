@@ -75,13 +75,20 @@ fn extract_cookies(headers: &laravel::axum::http::HeaderMap) -> String {
         .join("; ")
 }
 
+/// Non-production env: the provider boots (with a warning) and each tenant request is refused.
+/// With `APP_ENV=production` (the default) these apps refuse to boot instead — see
+/// `tests/authorization_hardening.rs`.
+fn local_env() -> Env {
+    Env::from_iter([("APP_ENV", "local")])
+}
+
 #[tokio::test]
 async fn untrusted_resolvers_fail_closed_without_authorizer_and_never_open_tenant_db() {
     // 1. Subdomain resolver with neither `.authorize_tenant(...)` nor `.allow_public_tenants()`
     let temp_sub = TempTenants::new();
     let tpl_sub = temp_sub.config().url_template;
     let app_sub = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(local_env())
         .with_tenancy_using(move |t| {
             t.database(tpl_sub)
                 .subdomain("failclosed.test")
@@ -125,7 +132,7 @@ async fn untrusted_resolvers_fail_closed_without_authorizer_and_never_open_tenan
     let temp_hdr = TempTenants::new();
     let tpl_hdr = temp_hdr.config().url_template;
     let app_hdr = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(local_env())
         .with_tenancy_using(move |t| {
             t.database(tpl_hdr)
                 .header("x-tenant-id")
@@ -168,7 +175,7 @@ async fn untrusted_resolvers_fail_closed_without_authorizer_and_never_open_tenan
     let temp_path = TempTenants::new();
     let tpl_path = temp_path.config().url_template;
     let app_path = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(local_env())
         .with_tenancy_using(move |t| {
             t.database(tpl_path)
                 .resolve_tenant(|req| {
@@ -316,24 +323,24 @@ async fn authorize_tenant_supports_bool_unit_redirect_named_fn_and_trait_impl_be
         .assert_json_path("tenant", "acme")
         .assert_json_path("titles.0", "ACME-TOP-SECRET");
 
-    // Alice trying to access `globex` -> 403 UnauthorizedTenant, AND `globex` DB NEVER opened!
+    // Alice trying to access `globex` -> 404 UnauthorizedTenant, AND `globex` DB NEVER opened!
     app_bool
         .get("http://globex.bool.test/docs")
         .header("x-user", "alice")
         .header("accept", "application/json")
         .await
-        .assert_status(403);
+        .assert_status(404);
     assert!(
         !temp.tenant_db_path("globex").exists(),
         "unauthorized caller must NEVER trigger creation/opening of victim tenant DB"
     );
 
-    // Unauthenticated request to `acme` -> 403!
+    // Unauthenticated request to `acme` -> 404!
     app_bool
         .get("http://acme.bool.test/docs")
         .header("accept", "application/json")
         .await
-        .assert_status(403);
+        .assert_status(404);
 
     // --- B. Named `async fn` returning `laravel::Result<()>` (abort_unless! 403) ---
     let temp_unit = TempTenants::new();
@@ -472,7 +479,7 @@ async fn authorize_tenant_supports_bool_unit_redirect_named_fn_and_trait_impl_be
         .header("x-allowed-tenant", "acme")
         .header("accept", "application/json")
         .await
-        .assert_status(403);
+        .assert_status(404);
     assert!(!temp_struct.tenant_db_path("globex").exists());
 }
 
@@ -599,7 +606,7 @@ async fn on_web_and_api_middleware_covers_both_groups_and_isolation_audit_catche
         .assert_json_path("count", 1);
 
     // 2. Reusable `TenantIsolationAudit` automatically discovers ALL `{tenant}` web + api routes
-    //    and proves Alice is rejected with 403 across EVERY SINGLE ONE for `globex`!
+    //    and proves Alice is rejected (404, never entering `globex`) across EVERY SINGLE ONE!
     let report = TenantIsolationAudit::new(&app)
         .discover_param_routes("tenant", "globex")
         .configure_request(|req| {
@@ -747,12 +754,12 @@ async fn session_resolver_works_alone_and_with_stacked_live_revocation_authorize
     .await
     .unwrap();
 
-    // Stacked `.authorize_tenant(...)` immediately rejects the revoked session with 403!
+    // Stacked `.authorize_tenant(...)` immediately rejects the revoked session with 404!
     app.get("/dashboard")
         .header("cookie", &cookie1)
         .header("accept", "application/json")
         .await
-        .assert_status(403);
+        .assert_status(404);
 }
 
 #[tokio::test]
@@ -1017,14 +1024,14 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
         .header("x-user", "alice")
         .header("accept", "application/json")
         .await
-        .assert_status(403);
+        .assert_status(404);
     assert!(!temp.tenant_db_path("stark").exists());
 
     // 5. Missing authorizer on `tenanted_private` -> FAILS CLOSED with 500 MissingTenantAuthorizer!
     let temp_noauth = TempTenants::new();
     let tpl_noauth = temp_noauth.config().url_template;
     let app_noauth = laravel::Application::configure()
-        .replace_env(Env::default())
+        .replace_env(local_env())
         .with_config(|cfg, _| {
             cfg.app.key = Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
             cfg.broadcasting
@@ -1055,8 +1062,9 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
         "tenanted_private without authorizer must fail closed without opening victim DB"
     );
 
-    // 6. Signed-session app (`t.session("active_org")`) without `.authorize_tenant(...)`:
-    //    `POST /broadcasting/auth` allows active session's tenant and rejects any OTHER tenant with 403!
+    // 6. Signed-session app (`t.session("active_org")` + explicit `.trust_signed_session()`) without
+    //    `.authorize_tenant(...)`: `POST /broadcasting/auth` allows active session's tenant and
+    //    rejects any OTHER tenant with 403!
     let temp_sess = TempTenants::new();
     let tpl_sess = temp_sess.config().url_template;
     let app_sess = laravel::Application::configure()
@@ -1068,7 +1076,9 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
             cfg.broadcasting.default = "reverb".into();
         })
         .with_tenancy_using(move |t| {
-            t.database(tpl_sess).session("active_org");
+            t.database(tpl_sess)
+                .session("active_org")
+                .trust_signed_session();
         })
         .with_routing(|routing, _| {
             routing.web(|r| {

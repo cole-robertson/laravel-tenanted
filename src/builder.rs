@@ -53,6 +53,7 @@ pub struct TenancyBuilder {
     middleware_target: MiddlewareTarget,
     authorizer: Option<Arc<dyn TenantAuthorizer>>,
     allow_public_tenants: bool,
+    trust_signed_session: bool,
     auto_cache: bool,
     set_default_cache: bool,
     allow_untenanted_cache: bool,
@@ -110,6 +111,7 @@ impl TenancyBuilder {
             middleware_target: MiddlewareTarget::Global,
             authorizer: None,
             allow_public_tenants: false,
+            trust_signed_session: false,
             auto_cache: true,
             set_default_cache: true,
             allow_untenanted_cache: false,
@@ -199,8 +201,9 @@ impl TenancyBuilder {
     /// attaching to the `web` middleware group (after `StartSession`) — ideal for Inertia / React
     /// org & account switchers and super-admin workspace switching!
     ///
-    /// Signed session resolution is trusted by default, and you can still stack
-    /// [`.authorize_tenant(...)`](Self::authorize_tenant) for live membership/revocation re-checks.
+    /// Pair with [`.authorize_tenant(...)`](Self::authorize_tenant) so membership is re-checked on
+    /// every request (revocation takes effect on the next request), or opt out explicitly with
+    /// [`.trust_signed_session()`](Self::trust_signed_session).
     pub fn session(&mut self, session_key: impl Into<String>) -> &mut Self {
         self.middleware = Some(ResolveTenantMiddleware::from_session(session_key));
         self.middleware_target = self.middleware_target.add_web();
@@ -210,9 +213,11 @@ impl TenancyBuilder {
     /// Register a middleware-level tenant authorizer that runs on the central/landlord connection
     /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
     ///
-    /// Required for untrusted HTTP resolvers (`subdomain`, `header`, `resolve_tenant`, `from_env`)
-    /// unless you explicitly opt in with [`.allow_public_tenants()`](Self::allow_public_tenants).
-    /// Also works stacked with [`.session(...)`](Self::session) for live membership re-checks.
+    /// Required for every resolver (`subdomain`, `header`, `resolve_tenant`, `from_env`, and
+    /// `session`) unless you explicitly opt out with
+    /// [`.allow_public_tenants()`](Self::allow_public_tenants) (or
+    /// [`.trust_signed_session()`](Self::trust_signed_session) for `session`). Without one, the app
+    /// refuses to boot when `APP_ENV=production`. Denials render `404 Not Found`.
     pub fn authorize_tenant<M>(&mut self, authorizer: impl IntoTenantAuthorizer<M>) -> &mut Self {
         self.authorizer = Some(authorizer.into_tenant_authorizer());
         self
@@ -223,6 +228,14 @@ impl TenancyBuilder {
     /// single-tenant edge demos).
     pub fn allow_public_tenants(&mut self) -> &mut Self {
         self.allow_public_tenants = true;
+        self
+    }
+
+    /// Explicitly trust the tenant stored in the signed session (see [`Self::session`]) without
+    /// re-checking membership on each request. Revoking a user's membership then has no effect
+    /// until their session changes; prefer [`.authorize_tenant(...)`](Self::authorize_tenant).
+    pub fn trust_signed_session(&mut self) -> &mut Self {
+        self.trust_signed_session = true;
         self
     }
 
@@ -482,6 +495,9 @@ impl TenancyBuilder {
         }
         if self.allow_public_tenants {
             provider = provider.allow_public_tenants();
+        }
+        if self.trust_signed_session {
+            provider = provider.trust_signed_session();
         }
         provider = match self.middleware_target {
             MiddlewareTarget::Global => provider,

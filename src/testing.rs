@@ -11,6 +11,7 @@ use laravel::routing::RouteInfo;
 use laravel::testing::{MakesHttpRequests, TestRequest};
 
 use crate::config::TenantConfig;
+use crate::manager::TenantManager;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -118,6 +119,9 @@ pub struct TenantRouteProbe {
     pub uri: String,
     pub route_pattern: String,
     pub status: u16,
+    /// `true` when the probe made the app enter a tenant scope (`TenantManager::run`), i.e. it got
+    /// past tenant authorization. A rejected probe never enters the tenant.
+    pub entered_tenant: bool,
     pub rejected: bool,
 }
 
@@ -141,7 +145,7 @@ impl TenantAuditReport {
     }
 
     /// Assert that at least one route was probed AND every probed route was rejected with one of
-    /// `allowed_rejection_statuses` (defaults to `[401, 403]`).
+    /// `allowed_rejection_statuses` (defaults to `[401, 403, 404]`) without entering the tenant.
     ///
     /// # Panics
     ///
@@ -162,8 +166,13 @@ impl TenantAuditReport {
                 self.allowed_rejection_statuses
             );
             for f in failures {
+                let entered = if f.entered_tenant {
+                    " after entering the tenant"
+                } else {
+                    ""
+                };
                 msg.push_str(&format!(
-                    "  - {} {} (pattern `{}`) -> HTTP {}\n",
+                    "  - {} {} (pattern `{}`) -> HTTP {}{entered}\n",
                     f.method, f.uri, f.route_pattern, f.status
                 ));
             }
@@ -222,8 +231,10 @@ pub struct TenantIsolationAudit<'a> {
 impl<'a> TenantIsolationAudit<'a> {
     /// Start a cross-tenant isolation audit against `app`.
     ///
-    /// Defaults to expecting HTTP `401` or `403` on every cross-tenant probe (never `404` or
-    /// `422`, which would indicate the request bypassed authorization and entered the tenant DB).
+    /// Defaults to expecting HTTP `401`, `403`, or `404` on every cross-tenant probe. Because a
+    /// denied tenant renders `404` (like a missing tenant), a probe also counts as a leak whenever
+    /// it entered the tenant scope — so a handler that 404s on a missing record after the request
+    /// got past authorization still fails the audit.
     pub fn new(app: &'a Application) -> Self {
         Self {
             app,
@@ -231,7 +242,7 @@ impl<'a> TenantIsolationAudit<'a> {
             explicit_probes: Vec::new(),
             param_overrides: HashMap::new(),
             skip_prefixes: Vec::new(),
-            allowed_statuses: vec![401, 403],
+            allowed_statuses: vec![401, 403, 404],
             request_configurator: None,
         }
     }
@@ -277,7 +288,8 @@ impl<'a> TenantIsolationAudit<'a> {
         self
     }
 
-    /// Override the HTTP status codes considered a valid cross-tenant rejection (default `[401, 403]`).
+    /// Override the HTTP status codes considered a valid cross-tenant rejection (default
+    /// `[401, 403, 404]`). A probe that entered the tenant scope is never a valid rejection.
     /// For example, include `302` if unauthenticated web routes redirect to `/login`.
     pub fn expect_statuses<I>(mut self, statuses: I) -> Self
     where
@@ -341,20 +353,24 @@ impl<'a> TenantIsolationAudit<'a> {
             plan.push((method, uri.clone(), uri));
         }
 
+        let manager = self.app.resolve::<TenantManager>().await;
         let mut probes = Vec::with_capacity(plan.len());
         for (method, uri, pattern) in plan {
             let mut req = self.app.request(method.clone(), &uri);
             if let Some(ref configure) = self.request_configurator {
                 req = configure(req);
             }
+            let entries_before = manager.scope_entries();
             let response = req.await;
+            let entered_tenant = manager.scope_entries() != entries_before;
             let status = response.status().as_u16();
-            let rejected = self.allowed_statuses.contains(&status);
+            let rejected = !entered_tenant && self.allowed_statuses.contains(&status);
             probes.push(TenantRouteProbe {
                 method,
                 uri,
                 route_pattern: pattern,
                 status,
+                entered_tenant,
                 rejected,
             });
         }

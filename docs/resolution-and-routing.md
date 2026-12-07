@@ -6,18 +6,31 @@
 
 ## Fail-Closed Middleware-Level Tenant Authorization
 
-When a tenant slug comes from untrusted client-controlled HTTP input (`subdomain`, `header`, `resolve_tenant`, or `from_env`), `ResolveTenantMiddleware` **fails closed in all environments** with `500 TenantedError::MissingTenantAuthorizer` BEFORE opening the tenant database unless you configure one of:
+Every resolver (`subdomain`, `header`, `resolve_tenant`, `from_env`, and `session`) picks the tenant from something the client sent, so `ResolveTenantMiddleware` requires one of:
 
-1. **`.authorize_tenant(...)`** — runs AFTER `sanitize_tenant_id` and BEFORE `TenantManager::run`, executing on the **central/landlord connection** (`without_tenant`) so central auth/membership/token queries work cleanly even with `require_tenant(true)` armed. Unauthorized callers are rejected BEFORE the victim tenant's SQLite/LiteBucket database pool is ever opened or hydrated — even if a route handler forgets to add its own auth check!
-2. **`.session("active_org")`** — resolves from a server-signed / encrypted Laravel session cookie (`TenantResolverTrust::SignedSession`), and still lets you stack `.authorize_tenant(...)` for live membership/revocation checks on every request.
-3. **`.allow_public_tenants()`** — explicit opt-in for intentionally public multi-tenant apps (marketing storefronts, public docs, demos).
+1. **`.authorize_tenant(...)`** (recommended) — runs AFTER `sanitize_tenant_id` and BEFORE `TenantManager::run`, executing on the **central/landlord connection** (`without_tenant`) so central auth/membership/token queries work cleanly even with `require_tenant(true)` armed. Unauthorized callers are rejected BEFORE the victim tenant's SQLite/LiteBucket database pool is ever opened or hydrated — even if a route handler forgets to add its own auth check. It runs on **every** request, including session-resolved ones, so revoking a membership takes effect on the user's next request.
+2. **`.allow_public_tenants()`** — explicit opt-out for intentionally public multi-tenant apps (marketing storefronts, public docs, demos).
+3. **`.trust_signed_session()`** — `.session(...)` only: enter whatever tenant the signed session holds without re-checking membership. The session value cannot be forged, but it outlives a revoked membership, so prefer `.authorize_tenant(...)`.
+
+What happens without one of them:
+
+| `APP_ENV` | Behaviour |
+|---|---|
+| `production` / `prod`, or unset (laravel-rust's default) | `TenantedServiceProvider` **refuses to boot** with `TenantedError::TenantAuthorizationNotConfigured` |
+| anything else (`local`, `testing`, `staging`, …) | boots with a warning; every tenant request is refused with `500 MissingTenantAuthorizer` before the tenant database is opened |
+
+A `ResolveTenantMiddleware` you append yourself (bypassing the provider) still refuses each tenant request.
+
+### Denied requests are `404`
+
+A denied request (`Ok(false)`, `TenantAuthDecision::Deny`, or returning `TenantedError::UnauthorizedTenant`) renders `404 Not Found` with the message ``tenant `acme` does not exist`` — the same status and message as `TenantNotFound` — so an outsider cannot use the response to learn which tenant slugs exist. Return your own response (e.g. `Ok(Some(Redirect::to("/login").into_response()))` or `laravel::abort(401)`) if guests should see something else. Broadcast channel auth (`tenanted_private` / `tenanted_presence`) still answers `403`, because `laravel::broadcast` reports every denied subscription that way.
 
 ### Flexible `TenantAuthOutcome` Return Types
 
 `.authorize_tenant(...)` accepts inline Rust 2024 async closures (`async |req: &Request, tenant: &str| { ... }`), named `async fn` functions, or custom `TenantAuthorizer` trait implementations. Return any `laravel::Result<O>` where `O: TenantAuthOutcome`:
 
-- `bool` — `Ok(true)` allows; `Ok(false)` rejects with `403 TenantedError::UnauthorizedTenant`
-- `()` — `Ok(())` allows; pair with `laravel::abort_unless(allowed, 403)?;` or `Err(...)` to reject
+- `bool` — `Ok(true)` allows; `Ok(false)` rejects with `404 TenantedError::UnauthorizedTenant`
+- `()` — `Ok(())` allows; pair with `laravel::abort_unless(allowed, 404)?;` or `Err(...)` to reject
 - `Option<laravel::http::Response>` — `Ok(None)` allows; `Ok(Some(Redirect::to("/login").into_response()))` short-circuits immediately (`302`) without opening the tenant DB
 - `TenantAuthDecision` — explicit `Allow` / `Deny` / `Respond(response)`
 
@@ -112,7 +125,7 @@ let report = TenantIsolationAudit::new(&app)
     .await;
 
 report.assert_middleware_attached();
-report.assert_all_rejected(); // fails if any route did not return 401/403
+report.assert_all_rejected(); // fails if any probe entered the tenant or did not return 401/403/404
 ```
 
 ---
@@ -268,10 +281,11 @@ pub struct CreateInvoice {
 |---|---|---|
 | `TenantedError::MissingTenant` | `400 Bad Request` | Required middleware or `Tenant` extractor ran with no tenant |
 | `TenantedError::InvalidTenantId` | `400 Bad Request` | Tenant ID failed `sanitize_tenant_id` (e.g. `../evil`) |
-| `TenantedError::UnauthorizedTenant` | `403 Forbidden` | `.authorize_tenant(...)` returned `false` / `Deny`, or a signed-session broadcast subscription targeted another tenant |
+| `TenantedError::UnauthorizedTenant` | `404 Not Found` (same message as `TenantNotFound`; `403` on `/broadcasting/auth`) | `.authorize_tenant(...)` returned `false` / `Deny`, or a `.trust_signed_session()` request targeted a tenant other than the session's |
 | `TenantedError::TenantNotFound` | `404 Not Found` | Unknown tenant when `auto_create(false)` (or `delete` on missing tenant) |
 | `TenantedError::TenantAlreadyExists` | `409 Conflict` | `create("acme")` / `tenant:create acme` called for an existing tenant |
 | `TenantedError::TenantBusy` | `409 Conflict` | `delete` or `evict` attempted while requests are still in-flight |
-| `TenantedError::MissingTenantAuthorizer` | `500 Internal Server Error` | Untrusted HTTP resolver or `tenanted_*` channel ran without `.authorize_tenant(...)` or `.allow_public_tenants()` |
+| `TenantedError::MissingTenantAuthorizer` | `500 Internal Server Error` | A resolver or `tenanted_*` channel ran without `.authorize_tenant(...)`, `.allow_public_tenants()`, or (sessions) `.trust_signed_session()` outside production |
+| `TenantedError::TenantAuthorizationNotConfigured` | boot error | Same misconfiguration with `APP_ENV=production` (or unset): the app refuses to boot |
 | `TenantedError::NoTenant` | `500 Internal Server Error` | Code requiring a tenant (cache, storage, broadcast, job middleware, `require()`) ran outside a tenant scope |
 | `TenantedError::MigrationFailed` | `500 Internal Server Error` | A tenant migration returned an error |

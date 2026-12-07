@@ -725,6 +725,7 @@ async fn tenanted_storage_isolates_files_blocks_traversal_and_cleans_up_on_delet
         })
         .with_tenancy_using(move |t| {
             t.database(tpl)
+                .without_http_middleware()
                 .cleanup_storage_disk("uploads")
                 .create_table("battle_items", |table| {
                     table.id();
@@ -802,6 +803,7 @@ async fn session_org_switcher_routes_web_requests_to_selected_org() {
         .with_tenancy_using(move |t| {
             t.database(tpl)
                 .session("active_org")
+                .trust_signed_session()
                 .create_table("battle_items", |table| {
                     table.id();
                     table.string("label").unique();

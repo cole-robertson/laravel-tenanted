@@ -11,9 +11,10 @@
 //!    [`TenantedChannelsExt::tenanted_presence`], which automatically:
 //!    - register `tenant.{_tenanted_id}.<pattern>`,
 //!    - extract & sanitize `<tenant_id>` from the incoming channel name,
-//!    - run the application's configured tenant authorizer (`t.authorize_tenant(...)` or signed
-//!      session match) BEFORE opening the target tenant's database or running your channel handler,
-//!      failing closed with `403` / `500` on unauthorized or missing authorizer, and
+//!    - run the application's configured tenant authorizer (`t.authorize_tenant(...)`, or the
+//!      signed-session match when `.trust_signed_session()` is set) BEFORE opening the target
+//!      tenant's database or running your channel handler, failing closed with `403` / `500` on
+//!      unauthorized or missing authorizer, and
 //!    - run your channel handler inside `TenantManager::run(&tenant, ...)` so `Tenant`, models,
 //!      and Route Model Binding automatically query THAT tenant's database.
 
@@ -144,6 +145,17 @@ where
             match manager.authorize_request(&request, &tid).await {
                 Ok(None) => {}
                 Ok(Some(early_response)) => return Err(early_response.into_http()),
+                // `laravel::broadcast` answers every denied subscription with `403` (it even maps
+                // extractor `404`s to `403`), so a tenant denial keeps that status here rather
+                // than the `404` it renders as on HTTP routes.
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<TenantedError>(),
+                        Some(TenantedError::UnauthorizedTenant { .. })
+                    ) =>
+                {
+                    return Err(laravel::abort(403).into_response());
+                }
                 Err(err) => return Err(err.into_response()),
             }
             let raw = request.into_http();

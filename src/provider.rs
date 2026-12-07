@@ -10,6 +10,7 @@ use laravel::foundation::ServiceProvider;
 use crate::cache::{TenantCacheEpochs, TenantedCacheSettings, TenantedCacheStore};
 use crate::commands;
 use crate::config::TenantConfig;
+use crate::error::TenantedError;
 use crate::manager::{TenantManager, set_global_manager};
 use crate::middleware::{
     IntoTenantAuthorizer, ResolveTenantMiddleware, TenantAuthPolicy, TenantAuthorizer,
@@ -51,12 +52,20 @@ impl MiddlewareTarget {
 /// - The `"tenanted"` `laravel::cache` driver (`app.cache().extend("tenanted", ...)`)
 /// - Native Artisan commands (`tenant:create`, `tenant:migrate`, `tenant:list`, `tenant:evict`, `tenant:delete`)
 /// - Fail-closed `require_tenant` guard at boot time when enabled on [`TenantConfig`]
+/// - Fail-closed tenant **authorization** check at boot: when a `ResolveTenantMiddleware` is
+///   configured without [`.authorize_tenant(...)`](Self::authorize_tenant) or an explicit opt-out
+///   ([`.allow_public_tenants()`](Self::allow_public_tenants), or
+///   [`.trust_signed_session()`](Self::trust_signed_session) for session resolvers), booting fails
+///   with [`TenantedError::TenantAuthorizationNotConfigured`] when `APP_ENV=production`
+///   (laravel-rust's default when unset). Other environments log a warning and refuse each tenant
+///   request with `500 MissingTenantAuthorizer`.
 pub struct TenantedServiceProvider {
     config: TenantConfig,
     middleware: Option<ResolveTenantMiddleware>,
     middleware_target: MiddlewareTarget,
     authorizer: Option<Arc<dyn TenantAuthorizer>>,
     allow_public_tenants: bool,
+    trust_signed_session: bool,
     register_commands: bool,
     register_cache_driver: bool,
     trust_subdomain_hosts: bool,
@@ -71,6 +80,7 @@ impl TenantedServiceProvider {
             middleware_target: MiddlewareTarget::Global,
             authorizer: None,
             allow_public_tenants: false,
+            trust_signed_session: false,
             register_commands: true,
             register_cache_driver: true,
             trust_subdomain_hosts: true,
@@ -128,8 +138,9 @@ impl TenantedServiceProvider {
     /// attaching the middleware to the `web` middleware group so it runs AFTER `StartSession`
     /// (ideal for Inertia / web org switchers and super-admin workspace switching).
     ///
-    /// Signed session resolution is trusted by default, and you can also stack
-    /// [`.authorize_tenant(...)`](Self::authorize_tenant) for live membership/revocation re-checks.
+    /// Pair with [`.authorize_tenant(...)`](Self::authorize_tenant) so membership is re-checked on
+    /// every request (revocation takes effect on the next request), or opt out explicitly with
+    /// [`.trust_signed_session()`](Self::trust_signed_session).
     pub fn resolve_from_session(mut self, session_key: impl Into<String>) -> Self {
         self.middleware = Some(ResolveTenantMiddleware::from_session(session_key));
         self.middleware_target = self.middleware_target.add_web();
@@ -137,7 +148,8 @@ impl TenantedServiceProvider {
     }
 
     /// Register a middleware-level tenant authorizer that runs on the central/landlord connection
-    /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool.
+    /// AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's database pool, for every
+    /// resolver (including signed sessions). Denials render `404 Not Found`.
     pub fn authorize_tenant<M>(mut self, authorizer: impl IntoTenantAuthorizer<M>) -> Self {
         self.authorizer = Some(authorizer.into_tenant_authorizer());
         self
@@ -147,6 +159,15 @@ impl TenantedServiceProvider {
     /// (for public multi-tenant apps such as marketing storefronts, public docs, or edge demos).
     pub fn allow_public_tenants(mut self) -> Self {
         self.allow_public_tenants = true;
+        self
+    }
+
+    /// Explicitly trust the tenant stored in a signed session without re-checking membership on
+    /// each request (see [`ResolveTenantMiddleware::trust_signed_session`]). Revoking a user's
+    /// membership then has no effect until their session changes; prefer
+    /// [`.authorize_tenant(...)`](Self::authorize_tenant).
+    pub fn trust_signed_session(mut self) -> Self {
+        self.trust_signed_session = true;
         self
     }
 
@@ -210,6 +231,9 @@ impl TenantedServiceProvider {
         if self.allow_public_tenants {
             mw = mw.allow_public_tenants();
         }
+        if self.trust_signed_session {
+            mw = mw.trust_signed_session();
+        }
         Some(mw)
     }
 
@@ -221,6 +245,7 @@ impl TenantedServiceProvider {
             authorizer: self.authorizer.clone(),
             signed_session_key: None,
             allow_public_tenants: self.allow_public_tenants,
+            trust_signed_session: false,
         }
     }
 }
@@ -232,8 +257,7 @@ impl ServiceProvider for TenantedServiceProvider {
                 && let Some(ref base) = mw.base_domain
             {
                 let mut hosts = vec![base.clone(), format!("*.{base}")];
-                let env_name = app.config().app.env.as_str();
-                if !matches!(env_name, "production" | "prod") {
+                if !is_production_env(app.config().app.env.as_str()) {
                     hosts.push("localhost".into());
                     hosts.push("127.0.0.1".into());
                 }
@@ -320,10 +344,13 @@ impl ServiceProvider for TenantedServiceProvider {
         if let Some(mw) = self.effective_middleware()
             && mw.requires_authorizer()
         {
+            let resolver = mw.resolver_description();
+            if is_production_env(app.config().app.env.as_str()) {
+                return Err(TenantedError::TenantAuthorizationNotConfigured { resolver }.into());
+            }
             tracing::warn!(
-                header = ?mw.header_name,
-                base_domain = ?mw.base_domain,
-                "laravel-tenanted: ResolveTenantMiddleware resolves tenants from untrusted HTTP input without `.authorize_tenant(...)` or `.allow_public_tenants()`. Tenant HTTP requests will fail closed with 500 MissingTenantAuthorizer until one is configured."
+                resolver = %resolver,
+                "laravel-tenanted: ResolveTenantMiddleware has no `.authorize_tenant(...)` (or explicit `.allow_public_tenants()` / `.trust_signed_session()`). Tenant HTTP requests will fail closed with 500 MissingTenantAuthorizer, and the app will refuse to boot with APP_ENV=production."
             );
         }
 
@@ -335,6 +362,12 @@ impl ServiceProvider for TenantedServiceProvider {
         }
         Ok(())
     }
+}
+
+/// `true` for the environment names this crate treats as production (`production`, `prod`).
+/// laravel-rust defaults `APP_ENV` to `production` when it is unset.
+pub(crate) fn is_production_env(env_name: &str) -> bool {
+    matches!(env_name, "production" | "prod")
 }
 
 fn extract_url_host(raw_url: &str) -> Option<String> {
