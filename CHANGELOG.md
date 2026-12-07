@@ -2,7 +2,14 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
-## [Unreleased - 0.3.0]
+## [0.3.1] - 2026-12-07
+
+### Fixed
+- **Physical cache key eviction on `TenantManager::delete()`**: `TenantCacheEpochs::evict_all` now deletes tracked physical keys directly on the underlying backing cache store (via registered `Weak` inner-store evictors) instead of calling `default_store()?.forget(&full_key)`, avoiding `NoTenant` errors and double-prefixing when `TenantedCacheStore` is the default store.
+- **Concurrent `laravel::context` race fix**: Replaced `Drop`-only `ContextRestoreGuard` with per-`Context` reference-counted `ContextSyncFuture` so concurrent `tokio::join!` / `tokio::select!` scopes cannot clobber `laravel::context` while `laravel::task::spawn` continues inheriting the active tenant across `.await` points.
+- **FQDN trailing-dot + `:port` normalization**: `ResolveTenantMiddleware::resolve_request` now normalizes trailing FQDN dots before `:port` (preserving IPv6 literals like `[::1]:443`) when validating `Host` against URI `:authority`.
+
+## [0.3.0] - 2026-12-06
 
 ### Breaking Security Hardening
 - **Production refuses to boot without tenant authorization (`TenantedError::TenantAuthorizationNotConfigured`)**: with `APP_ENV=production` or `prod` — and with `APP_ENV` unset, which laravel-rust treats as production — `TenantedServiceProvider::boot` now fails when a `ResolveTenantMiddleware` is configured without `.authorize_tenant(...)`, `.allow_public_tenants()`, or (session resolvers only) `.trust_signed_session()`. This includes zero-config `.with_tenancy()`, which resolves from `X-Tenant-ID` / subdomains. Other environments keep the boot warning and the per-request `500 MissingTenantAuthorizer`. Queue/CLI-only apps should call `.without_http_middleware()`.

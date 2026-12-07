@@ -589,6 +589,110 @@ async fn hand_registered_middleware_without_authorizer_still_refuses_each_reques
     assert!(!temp.tenant_db_path("acme").exists());
 }
 
+#[tokio::test]
+async fn delete_evicts_physical_cache_keys_and_concurrent_join_does_not_corrupt_context() {
+    let temp = TempTenants::new();
+    let cfg: TenantConfig = temp.config();
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_tenancy_using(move |t| {
+            t.database(cfg.url_template.clone())
+                .without_http_middleware()
+                .auto_create(true);
+        })
+        .create();
+    app.boot().await.unwrap();
+
+    app.scope(async || {
+        let mgr = laravel_tenanted::manager().await.unwrap();
+        mgr.create("acme").await.unwrap();
+        mgr.create("beta").await.unwrap();
+
+        // 1. Concurrent tokio::join! of run("acme", ...) and run("beta", ...) must keep each
+        //    branch's `laravel::context["tenant"]` isolated and restore `None` cleanly on exit!
+        assert_eq!(laravel::context::get::<String>("tenant"), None);
+        let (a_res, b_res) = tokio::join!(
+            mgr.run("acme", async {
+                assert_eq!(laravel::context::get::<String>("tenant").as_deref(), Some("acme"));
+                tokio::task::yield_now().await;
+                assert_eq!(laravel::context::get::<String>("tenant").as_deref(), Some("acme"));
+                tokio::task::yield_now().await;
+                Ok::<_, laravel::Error>(laravel::context::get::<String>("tenant"))
+            }),
+            mgr.run("beta", async {
+                assert_eq!(laravel::context::get::<String>("tenant").as_deref(), Some("beta"));
+                tokio::task::yield_now().await;
+                assert_eq!(laravel::context::get::<String>("tenant").as_deref(), Some("beta"));
+                tokio::task::yield_now().await;
+                Ok::<_, laravel::Error>(laravel::context::get::<String>("tenant"))
+            }),
+        );
+        assert_eq!(a_res.unwrap().as_deref(), Some("acme"));
+        assert_eq!(b_res.unwrap().as_deref(), Some("beta"));
+        assert_eq!(
+            laravel::context::get::<String>("tenant"),
+            None,
+            "concurrent join must not leak a tenant into outer laravel::context"
+        );
+
+        // Also verify nested without_tenant interleaved with run() restores outer tenant cleanly.
+        mgr.run("acme", async {
+            let (inner_none, inner_beta) = tokio::join!(
+                mgr.without_tenant(async {
+                    assert_eq!(laravel::context::get::<String>("tenant"), None);
+                    tokio::task::yield_now().await;
+                    assert_eq!(laravel::context::get::<String>("tenant"), None);
+                    Ok::<_, laravel::Error>(())
+                }),
+                mgr.run("beta", async {
+                    assert_eq!(laravel::context::get::<String>("tenant").as_deref(), Some("beta"));
+                    tokio::task::yield_now().await;
+                    assert_eq!(laravel::context::get::<String>("tenant").as_deref(), Some("beta"));
+                    Ok::<_, laravel::Error>(())
+                }),
+            );
+            inner_none.unwrap();
+            inner_beta.unwrap();
+            assert_eq!(laravel::context::get::<String>("tenant").as_deref(), Some("acme"));
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(laravel::context::get::<String>("tenant"), None);
+
+        // 2. Deleting a tenant eagerly evicts physical keys from TenantedCacheStore (even when
+        //    called outside any tenant scope with fail-closed default cache!) without touching beta.
+        mgr.run("acme", async {
+            laravel::cache::put("secret", "acme-val", std::time::Duration::from_secs(300)).await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+        mgr.run("beta", async {
+            laravel::cache::put("secret", "beta-val", std::time::Duration::from_secs(300)).await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+
+        // Call delete() outside any tenant scope!
+        mgr.delete("acme").await.unwrap();
+        mgr.create("acme").await.unwrap();
+
+        let acme_after: Option<String> = mgr
+            .run("acme", async { laravel::cache::get::<String>("secret").await })
+            .await
+            .unwrap();
+        let beta_after: Option<String> = mgr
+            .run("beta", async { laravel::cache::get::<String>("secret").await })
+            .await
+            .unwrap();
+        assert_eq!(acme_after, None, "deleted tenant cache must not survive recreate");
+        assert_eq!(beta_after.as_deref(), Some("beta-val"), "sibling tenant cache must remain intact");
+    })
+    .await;
+}
+
 fn path_tenant(req: &Request) -> Option<String> {
     let mut parts = req.path().trim_start_matches('/').split('/');
     (parts.next() == Some("t"))

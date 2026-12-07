@@ -9,6 +9,8 @@
 //!    (e.g., `"redis"`, `"database"`, `"memory"`), returned by `laravel_tenanted::cache()`.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -23,14 +25,32 @@ use crate::manager::active_tenant;
 const CENTRAL_SCOPE: &str = "__central__";
 const MAX_TRACKED_KEYS_PER_SCOPE: usize = 32_768;
 
+type BoxFutureUnit = Pin<Box<dyn Future<Output = ()> + Send>>;
+type PhysicalKeyEvictor = Arc<dyn Fn(Vec<String>) -> Option<BoxFutureUnit> + Send + Sync>;
+
 /// Shared per-tenant cache generation epochs so `flush()` invalidates only cache keys for the
 /// active tenant (without breaking active atomic locks), while `TenantManager::delete()`
 /// invalidates BOTH cache keys and locks in O(1) without touching any other tenant.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct TenantCacheEpochs {
     key_epochs: RwLock<HashMap<String, u64>>,
     lock_epochs: RwLock<HashMap<String, u64>>,
-    tracked_keys: Mutex<HashMap<String, HashSet<String>>>,
+    /// Physical keys written via [`TenantedCacheStore`] (evicted directly on each store's inner
+    /// backend without going back through `TenantedCacheStore`'s prefixer).
+    store_tracked_keys: Mutex<HashMap<String, HashSet<String>>>,
+    /// Weak physical-key evictors registered by live [`TenantedCacheStore`] instances.
+    store_evictors: Mutex<Vec<PhysicalKeyEvictor>>,
+    /// Physical keys written via [`TenantedCache`] wrapper around a raw `Repository`.
+    repo_tracked_keys: Mutex<HashMap<String, HashSet<String>>>,
+    /// Raw `Repository` handles seen by [`TenantedCache`] so `delete()` can evict physical keys
+    /// directly on the exact backing store (even non-default Redis/database stores).
+    repo_evictors: Mutex<Vec<Repository>>,
+}
+
+impl std::fmt::Debug for TenantCacheEpochs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantCacheEpochs").finish_non_exhaustive()
+    }
 }
 
 impl TenantCacheEpochs {
@@ -75,7 +95,7 @@ impl TenantCacheEpochs {
     }
 
     pub(crate) fn record_key(&self, scope: &str, full_key: &str) {
-        let mut tracked = self.tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracked = self.store_tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
         let set = tracked.entry(scope.to_owned()).or_default();
         if set.len() < MAX_TRACKED_KEYS_PER_SCOPE {
             set.insert(full_key.to_owned());
@@ -83,36 +103,111 @@ impl TenantCacheEpochs {
     }
 
     pub(crate) fn forget_tracked_key(&self, scope: &str, full_key: &str) {
-        let mut tracked = self.tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracked = self.store_tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(set) = tracked.get_mut(scope) {
             set.remove(full_key);
         }
     }
 
+    pub(crate) fn record_repo_key(&self, scope: &str, full_key: &str, repo: &Repository) {
+        {
+            let mut tracked = self.repo_tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
+            let set = tracked.entry(scope.to_owned()).or_default();
+            if set.len() < MAX_TRACKED_KEYS_PER_SCOPE {
+                set.insert(full_key.to_owned());
+            }
+        }
+        let mut repos = self.repo_evictors.lock().unwrap_or_else(|e| e.into_inner());
+        if repos.len() < 16 && !repos.iter().any(|r| r.name() == repo.name()) {
+            repos.push(repo.clone());
+        }
+    }
+
+    pub(crate) fn forget_tracked_repo_key(&self, scope: &str, full_key: &str) {
+        let mut tracked = self.repo_tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = tracked.get_mut(scope) {
+            set.remove(full_key);
+        }
+    }
+
+    pub(crate) fn register_store_evictor<S: Store + 'static>(&self, inner: &Arc<S>) {
+        let weak = Arc::downgrade(inner);
+        let evictor: PhysicalKeyEvictor = Arc::new(move |keys: Vec<String>| {
+            let store = weak.upgrade()?;
+            Some(Box::pin(async move {
+                for k in keys {
+                    let _ = store.forget(&k).await;
+                }
+            }))
+        });
+        let mut guard = self.store_evictors.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(evictor);
+    }
+
     /// Increment `scope`'s cache key epoch by 1 (used by `flush()` so active atomic locks stay
-    /// intact) and return any tracked physical keys so a backing store can delete them eagerly.
+    /// intact) and return any tracked physical keys written through `TenantedCacheStore`.
     pub(crate) fn bump_keys(&self, scope: &str) -> Vec<String> {
         {
             let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
             let entry = epochs.entry(scope.to_owned()).or_insert(0);
             *entry = entry.wrapping_add(1).max(1);
         }
-        let mut tracked = self.tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracked = self.store_tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
         tracked
             .remove(scope)
             .map(|set| set.into_iter().collect())
             .unwrap_or_default()
     }
 
-    /// Increment BOTH key and lock epochs for `scope` (used by `TenantManager::delete()` so a
-    /// deleted + recreated tenant starts with a completely clean cache and lock namespace).
-    pub(crate) fn bump_all(&self, scope: &str) -> Vec<String> {
+    /// Increment BOTH key and lock epochs for `scope` and eagerly delete every tracked physical
+    /// key directly on the underlying `TenantedCacheStore` inner stores and `TenantedCache`
+    /// repositories — avoiding double-prefixing or `NoTenant` errors during `TenantManager::delete`.
+    pub(crate) async fn evict_all(&self, scope: &str) {
         {
             let mut lock_ep = self.lock_epochs.write().unwrap_or_else(|e| e.into_inner());
             let entry = lock_ep.entry(scope.to_owned()).or_insert(0);
             *entry = entry.wrapping_add(1).max(1);
         }
-        self.bump_keys(scope)
+        let store_keys = self.bump_keys(scope);
+        let repo_keys: Vec<String> = {
+            let mut tracked = self.repo_tracked_keys.lock().unwrap_or_else(|e| e.into_inner());
+            tracked
+                .remove(scope)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default()
+        };
+
+        if !store_keys.is_empty() {
+            let futs: Vec<BoxFutureUnit> = {
+                let mut evictors = self.store_evictors.lock().unwrap_or_else(|e| e.into_inner());
+                let mut live = Vec::with_capacity(evictors.len());
+                let mut out = Vec::new();
+                for ev in evictors.drain(..) {
+                    if let Some(fut) = ev(store_keys.clone()) {
+                        live.push(ev);
+                        out.push(fut);
+                    }
+                }
+                *evictors = live;
+                out
+            };
+            for fut in futs {
+                fut.await;
+            }
+        }
+
+        if !repo_keys.is_empty() {
+            let repos: Vec<Repository> = self
+                .repo_evictors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for repo in repos {
+                for full_key in &repo_keys {
+                    let _ = repo.forget(full_key).await;
+                }
+            }
+        }
     }
 }
 
@@ -158,7 +253,7 @@ impl TenantedCacheSettings {
 /// returns [`TenantedError::NoTenant`]. Call [`Self::allow_untenanted`] to namespace non-tenant
 /// calls under `central:` instead.
 pub struct TenantedCacheStore<S: Store = MemoryStore> {
-    inner: S,
+    inner: Arc<S>,
     context_key: String,
     allow_landlord: bool,
     epochs: Arc<TenantCacheEpochs>,
@@ -171,18 +266,22 @@ impl TenantedCacheStore<MemoryStore> {
     }
 }
 
-impl<S: Store> TenantedCacheStore<S> {
+impl<S: Store + 'static> TenantedCacheStore<S> {
     /// Wrap any `laravel::cache::Store` with automatic per-tenant key & lock namespacing.
     pub fn new(inner: S) -> Self {
+        let inner = Arc::new(inner);
+        let epochs = Arc::new(TenantCacheEpochs::new());
+        epochs.register_store_evictor(&inner);
         Self {
             inner,
             context_key: "tenant".into(),
             allow_landlord: false,
-            epochs: Arc::new(TenantCacheEpochs::new()),
+            epochs,
         }
     }
 
     pub(crate) fn with_epochs(mut self, epochs: Arc<TenantCacheEpochs>) -> Self {
+        epochs.register_store_evictor(&self.inner);
         self.epochs = epochs;
         self
     }
@@ -224,7 +323,7 @@ impl<S: Store> TenantedCacheStore<S> {
     }
 }
 
-impl<S: Store> Store for TenantedCacheStore<S> {
+impl<S: Store + 'static> Store for TenantedCacheStore<S> {
     async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
         let (_, k) = self.scoped_key(key)?;
         self.inner.get(&k).await
@@ -407,7 +506,7 @@ impl TenantedCache {
         let k = self.key(key);
         self.repo.put(&k, value, ttl).await?;
         if let Some(ref epochs) = self.epochs {
-            epochs.record_key(&self.tenant, &k);
+            epochs.record_repo_key(&self.tenant, &k, &self.repo);
         }
         Ok(())
     }
@@ -415,7 +514,7 @@ impl TenantedCache {
     pub async fn forget(&self, key: &str) -> laravel::Result<bool> {
         let k = self.key(key);
         if let Some(ref epochs) = self.epochs {
-            epochs.forget_tracked_key(&self.tenant, &k);
+            epochs.forget_tracked_repo_key(&self.tenant, &k);
         }
         self.repo.forget(&k).await
     }
@@ -423,8 +522,63 @@ impl TenantedCache {
     pub async fn pull<T: DeserializeOwned>(&self, key: &str) -> laravel::Result<Option<T>> {
         let k = self.key(key);
         if let Some(ref epochs) = self.epochs {
-            epochs.forget_tracked_key(&self.tenant, &k);
+            epochs.forget_tracked_repo_key(&self.tenant, &k);
         }
         self.repo.pull(&k).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::CURRENT_TENANT;
+
+    #[tokio::test]
+    async fn evict_all_deletes_physical_keys_directly_on_inner_store() {
+        let epochs = Arc::new(TenantCacheEpochs::new());
+        let inner = Arc::new(MemoryStore::default());
+        epochs.register_store_evictor(&inner);
+        let store = TenantedCacheStore {
+            inner: Arc::clone(&inner),
+            context_key: "tenant".into(),
+            allow_landlord: false,
+            epochs: Arc::clone(&epochs),
+        };
+
+        CURRENT_TENANT
+            .scope(Some("acme".to_string()), async {
+                store
+                    .put("profile", "secret-acme".into(), Duration::from_secs(60))
+                    .await
+                    .unwrap();
+            })
+            .await;
+        CURRENT_TENANT
+            .scope(Some("beta".to_string()), async {
+                store
+                    .put("profile", "secret-beta".into(), Duration::from_secs(60))
+                    .await
+                    .unwrap();
+            })
+            .await;
+
+        assert_eq!(
+            inner.get("tenant:acme:k:v0:profile").await.unwrap().as_deref(),
+            Some("secret-acme")
+        );
+        assert_eq!(
+            inner.get("tenant:beta:k:v0:profile").await.unwrap().as_deref(),
+            Some("secret-beta")
+        );
+
+        // Evict outside any tenant scope — must delete acme's physical key directly without
+        // double-prefixing or failing with NoTenant, and leave beta untouched!
+        epochs.evict_all("acme").await;
+
+        assert_eq!(inner.get("tenant:acme:k:v0:profile").await.unwrap(), None);
+        assert_eq!(
+            inner.get("tenant:beta:k:v0:profile").await.unwrap().as_deref(),
+            Some("secret-beta")
+        );
     }
 }
