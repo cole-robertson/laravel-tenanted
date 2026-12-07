@@ -240,7 +240,10 @@ fn main() -> ExitCode {
         // TENANT_MAX_OPEN, arms fail-closed `require_tenant()`, wires `ResolveTenantMiddleware` +
         // `TrustHosts`, registers `"tenanted"` cache as default, and registers all 5 `tenant:*` commands!
         .with_tenancy_using(|t| {
+            // This interactive demo is intentionally public & unauthenticated; authenticated
+            // SaaS apps should call `.authorize_tenant(...)` instead of `.allow_public_tenants()`.
             t.central_connection("central")
+                .allow_public_tenants()
                 .auto_create(false)
                 .cleanup_storage_disk("uploads")
                 .create_table("invoices", |table| {
