@@ -9,7 +9,7 @@ description = "Complete deployable multi-tenant Laravel for Rust SaaS starter bu
 
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
-laravel-tenanted = "0.5.0"
+laravel-tenanted = "0.5.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
