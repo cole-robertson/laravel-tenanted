@@ -2,6 +2,14 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.5.2] - 2026-12-08
+
+### Performance & Reliability
+- **Boxed tenant-scope futures (`run`, `run_existing`, `using_tenant`, `with_tenant`, `without_tenant`, `central`, `landlord`)**:
+  - `Box::pin(fut)` at scope entry eliminates 6x stack-frame amplification of large `async` blocks in debug builds (preventing 2 MiB default test-thread stack overflows in downstream apps with large `using_tenant(...)` handlers/tests).
+- **Thin hot-path stack frame in `TenantedBroadcastMiddleware`**:
+  - Outlined and boxed the `POST /broadcasting/auth` verification and presence-response rewrite paths so non-broadcasting HTTP requests pay near-zero stack overhead and zero heap allocation.
+
 ## [0.5.1] - 2026-12-08
 
 ### Added & Security Hardening

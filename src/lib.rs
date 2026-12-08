@@ -202,64 +202,73 @@ pub fn current_connection_name() -> Option<String> {
 
 /// Run an async block strictly scoped to one validated tenant — exact Rust equivalent of
 /// Rails' `ApplicationRecord.with_tenant("acme") { ... }`.
-pub async fn run<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+pub fn run<F, T>(tenant_id: &str, fut: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    let mgr = manager::resolve_manager().await?;
-    mgr.run(tenant_id, fut).await
+    let fut = Box::pin(fut);
+    async move {
+        let mgr = manager::resolve_manager().await?;
+        mgr.run(tenant_id, fut).await
+    }
 }
 
 /// Run an async block strictly scoped to an **already existing** tenant, NEVER auto-creating a
 /// missing/deleted tenant database.
-pub async fn run_existing<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+pub fn run_existing<F, T>(tenant_id: &str, fut: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    let mgr = manager::resolve_manager().await?;
-    mgr.run_existing(tenant_id, fut).await
+    let fut = Box::pin(fut);
+    async move {
+        let mgr = manager::resolve_manager().await?;
+        mgr.run_existing(tenant_id, fut).await
+    }
 }
 
 /// Alias for [`run`] matching Rails' `with_tenant`.
-pub async fn with_tenant<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+pub fn with_tenant<F, T>(tenant_id: &str, fut: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    run(tenant_id, fut).await
+    run(tenant_id, fut)
 }
 
 /// Alias for [`run`] matching `laravel::db::using_connection`.
-pub async fn using_tenant<F, T>(tenant_id: &str, fut: F) -> laravel::Result<T>
+pub fn using_tenant<F, T>(tenant_id: &str, fut: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    run(tenant_id, fut).await
+    run(tenant_id, fut)
 }
 
 /// Temporarily execute `fut` outside any tenant scope on the central (shared) database —
 /// exact sibling of `laravel::model::without_events` and Rails' `without_tenant`.
-pub async fn without_tenant<F, T>(fut: F) -> laravel::Result<T>
+pub fn without_tenant<F, T>(fut: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    let mgr = manager::resolve_manager().await?;
-    mgr.without_tenant(fut).await
+    let fut = Box::pin(fut);
+    async move {
+        let mgr = manager::resolve_manager().await?;
+        mgr.without_tenant(fut).await
+    }
 }
 
 /// Alias for [`without_tenant`] familiar to `stancl/tenancy` users.
-pub async fn central<F, T>(fut: F) -> laravel::Result<T>
+pub fn central<F, T>(fut: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    without_tenant(fut).await
+    without_tenant(fut)
 }
 
 /// Alias for [`without_tenant`] familiar to `spatie/laravel-multitenancy` users.
-pub async fn landlord<F, T>(fut: F) -> laravel::Result<T>
+pub fn landlord<F, T>(fut: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>>,
 {
-    without_tenant(fut).await
+    without_tenant(fut)
 }
 
 /// Spawn a background Tokio task pinned to the currently active tenant, carrying `CURRENT_TENANT`,

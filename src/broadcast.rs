@@ -754,122 +754,108 @@ pub struct TenantedBroadcastMiddleware;
 impl laravel::http::Middleware for TenantedBroadcastMiddleware {
     async fn handle(
         &self,
-        mut request: laravel::http::Request,
+        request: laravel::http::Request,
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
         if *request.method() == laravel::axum::http::Method::POST
             && is_broadcast_auth_path(request.path())
         {
-            request.load_input().await?;
-            let channel_name = match extract_requested_channel_name(&request) {
-                Ok(opt) => opt,
-                Err(()) => return Err(laravel::abort(403)),
-            };
-
-            if let Some(channel_name) = channel_name {
-                if !validate_wire_channel_name(&channel_name) {
-                    return Err(laravel::abort(403));
-                }
-
-                let (ctx_key, allow_all_unscoped, allowlist, uses_path_prefix) =
-                    broadcast_runtime_policy();
-                let is_allowlisted = allow_all_unscoped
-                    || allowlist
-                        .iter()
-                        .any(|pat| matches_unscoped_channel_pattern(pat, &channel_name));
-
-                if !is_allowlisted {
-                    match active_tenant_checked(&ctx_key).map_err(|_| laravel::abort(403))? {
-                        Some(active) => {
-                            let tid =
-                                sanitize_tenant_id(&active).map_err(|_| laravel::abort(403))?;
-                            if !channel_matches_active_tenant(&channel_name, &tid) {
-                                return Err(laravel::abort(403));
-                            }
-                        }
-                        None if uses_path_prefix => {
-                            // Path-prefix apps (`/{prefix}/{tenant}/...`) cannot carry a path
-                            // prefix on Reverb's fixed `POST /broadcasting/auth` endpoint.
-                            // Fail closed unless the wire channel is strictly tenant-prefixed AND
-                            // the app's configured tenant authorizer admits this caller BEFORE
-                            // any channel handler or tenant DB runs.
-                            let tid = extract_tenanted_channel_tenant(&channel_name)
-                                .ok_or_else(|| laravel::abort(403))?;
-                            let manager =
-                                resolve_manager().await.map_err(|_| laravel::abort(403))?;
-                            match manager.authorize_request(&request, &tid).await {
-                                Ok(None) => {}
-                                Ok(Some(early)) => return Ok(early),
-                                Err(_) => return Err(laravel::abort(403)),
-                            }
-                        }
-                        None => return Err(laravel::abort(403)),
-                    }
-                }
-            }
+            return Box::pin(handle_broadcast_auth(request, next)).await;
         }
 
         let response = next.run(request).await;
 
-        if Context::current().is_none() {
-            return Ok(response);
+        if Context::current().is_some()
+            && let Some(pending) =
+                laravel::context::get_hidden::<PendingPresenceRewrite>(HIDDEN_PRESENCE_AUTH_KEY)
+        {
+            laravel::context::forget_hidden(HIDDEN_PRESENCE_AUTH_KEY);
+            return Box::pin(rewrite_presence_response(response, pending)).await;
         }
-        let Some(pending) =
+
+        Ok(response)
+    }
+}
+
+async fn handle_broadcast_auth(
+    mut request: laravel::http::Request,
+    next: laravel::http::Next,
+) -> laravel::Result<laravel::http::Response> {
+    request.load_input().await?;
+    let channel_name = match extract_requested_channel_name(&request) {
+        Ok(opt) => opt,
+        Err(()) => return Err(laravel::abort(403)),
+    };
+
+    if let Some(channel_name) = channel_name {
+        if !validate_wire_channel_name(&channel_name) {
+            return Err(laravel::abort(403));
+        }
+
+        let (ctx_key, allow_all_unscoped, allowlist, uses_path_prefix) = broadcast_runtime_policy();
+        let is_allowlisted = allow_all_unscoped
+            || allowlist
+                .iter()
+                .any(|pat| matches_unscoped_channel_pattern(pat, &channel_name));
+
+        if !is_allowlisted {
+            match active_tenant_checked(&ctx_key).map_err(|_| laravel::abort(403))? {
+                Some(active) => {
+                    let tid = sanitize_tenant_id(&active).map_err(|_| laravel::abort(403))?;
+                    if !channel_matches_active_tenant(&channel_name, &tid) {
+                        return Err(laravel::abort(403));
+                    }
+                }
+                None if uses_path_prefix => {
+                    // Path-prefix apps (`/{prefix}/{tenant}/...`) cannot carry a path
+                    // prefix on Reverb's fixed `POST /broadcasting/auth` endpoint.
+                    // Fail closed unless the wire channel is strictly tenant-prefixed AND
+                    // the app's configured tenant authorizer admits this caller BEFORE
+                    // any channel handler or tenant DB runs.
+                    let tid = extract_tenanted_channel_tenant(&channel_name)
+                        .ok_or_else(|| laravel::abort(403))?;
+                    let manager = resolve_manager().await.map_err(|_| laravel::abort(403))?;
+                    match manager.authorize_request(&request, &tid).await {
+                        Ok(None) => {}
+                        Ok(Some(early)) => return Ok(early),
+                        Err(_) => return Err(laravel::abort(403)),
+                    }
+                }
+                None => return Err(laravel::abort(403)),
+            }
+        }
+    }
+
+    let response = next.run(request).await;
+
+    if Context::current().is_some()
+        && let Some(pending) =
             laravel::context::get_hidden::<PendingPresenceRewrite>(HIDDEN_PRESENCE_AUTH_KEY)
-        else {
-            return Ok(response);
-        };
+    {
         laravel::context::forget_hidden(HIDDEN_PRESENCE_AUTH_KEY);
+        return rewrite_presence_response(response, pending).await;
+    }
 
-        let http_resp = response.into_http();
-        if !http_resp.status().is_success() {
-            return Ok(laravel::http::Response::from_http(http_resp));
-        }
+    Ok(response)
+}
 
-        let (mut parts, body) = http_resp.into_parts();
-        let bytes = laravel::axum::body::to_bytes(body, 256 * 1024)
-            .await
-            .map_err(|e| {
-                laravel::Error::msg(format!("failed reading broadcast auth response: {e}"))
-            })?;
+async fn rewrite_presence_response(
+    response: laravel::http::Response,
+    pending: PendingPresenceRewrite,
+) -> laravel::Result<laravel::http::Response> {
+    let http_resp = response.into_http();
+    if !http_resp.status().is_success() {
+        return Ok(laravel::http::Response::from_http(http_resp));
+    }
 
-        let mut grant: Value = match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(_) => {
-                return Ok(laravel::http::Response::from_http(
-                    laravel::axum::http::Response::from_parts(
-                        parts,
-                        laravel::axum::body::Body::from(bytes),
-                    ),
-                ));
-            }
-        };
+    let (mut parts, body) = http_resp.into_parts();
+    let bytes = laravel::axum::body::to_bytes(body, 256 * 1024)
+        .await
+        .map_err(|e| laravel::Error::msg(format!("failed reading broadcast auth response: {e}")))?;
 
-        let Some(channel_data_str) = grant.get("channel_data").and_then(Value::as_str) else {
-            return Ok(laravel::http::Response::from_http(
-                laravel::axum::http::Response::from_parts(
-                    parts,
-                    laravel::axum::body::Body::from(bytes),
-                ),
-            ));
-        };
-
-        let mut channel_data: Value = serde_json::from_str(channel_data_str)
-            .map_err(|e| laravel::Error::msg(format!("invalid presence channel_data JSON: {e}")))?;
-
-        let raw_id = match channel_data.get("user_id") {
-            Some(Value::String(s)) => s.clone(),
-            Some(other) if !other.is_null() => other.to_string(),
-            _ => {
-                return Err(laravel::Error::msg(
-                    "presence channel_data is missing user_id",
-                ));
-            }
-        };
-
-        let prefixed_id = tenanted_member_id(&pending.tenant, &raw_id)?;
-        if prefixed_id == raw_id {
-            // Already prefixed by `broadcast::member(...)` — preserve original signed response.
+    let mut grant: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
             return Ok(laravel::http::Response::from_http(
                 laravel::axum::http::Response::from_parts(
                     parts,
@@ -877,47 +863,80 @@ impl laravel::http::Middleware for TenantedBroadcastMiddleware {
                 ),
             ));
         }
+    };
 
-        channel_data["user_id"] = Value::String(prefixed_id);
-        let new_channel_data = serde_json::to_string(&channel_data)?;
-
-        let auth_header = grant
-            .get("auth")
-            .and_then(Value::as_str)
-            .ok_or_else(|| laravel::Error::msg("presence grant missing auth signature"))?;
-        let (auth_key, _) = auth_header
-            .split_once(':')
-            .ok_or_else(|| laravel::Error::msg("malformed presence auth grant"))?;
-
-        let socket_id = pending.socket_id.as_deref().ok_or_else(|| {
-            laravel::Error::msg("missing socket_id while re-signing tenanted presence grant")
-        })?;
-        let channel_name = pending.channel_name.as_deref().ok_or_else(|| {
-            laravel::Error::msg("missing channel_name while re-signing tenanted presence grant")
-        })?;
-
-        let settings = find_reverb_settings_by_key(auth_key).ok_or_else(|| {
-            laravel::Error::msg(format!(
-                "unable to re-sign tenanted presence grant: no configured Reverb connection matches key `{auth_key}`"
-            ))
-        })?;
-
-        let signed = format!("{socket_id}:{channel_name}:{new_channel_data}");
-        let signature = hmac_sha256_hex(settings.secret.as_bytes(), signed.as_bytes());
-        grant["auth"] = Value::String(format!("{}:{signature}", settings.key));
-        grant["channel_data"] = Value::String(new_channel_data);
-
-        let new_bytes = serde_json::to_vec(&grant)?;
-        parts
-            .headers
-            .remove(laravel::axum::http::header::CONTENT_LENGTH);
-        Ok(laravel::http::Response::from_http(
+    let Some(channel_data_str) = grant.get("channel_data").and_then(Value::as_str) else {
+        return Ok(laravel::http::Response::from_http(
             laravel::axum::http::Response::from_parts(
                 parts,
-                laravel::axum::body::Body::from(new_bytes),
+                laravel::axum::body::Body::from(bytes),
             ),
-        ))
+        ));
+    };
+
+    let mut channel_data: Value = serde_json::from_str(channel_data_str)
+        .map_err(|e| laravel::Error::msg(format!("invalid presence channel_data JSON: {e}")))?;
+
+    let raw_id = match channel_data.get("user_id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) if !other.is_null() => other.to_string(),
+        _ => {
+            return Err(laravel::Error::msg(
+                "presence channel_data is missing user_id",
+            ));
+        }
+    };
+
+    let prefixed_id = tenanted_member_id(&pending.tenant, &raw_id)?;
+    if prefixed_id == raw_id {
+        // Already prefixed by `broadcast::member(...)` — preserve original signed response.
+        return Ok(laravel::http::Response::from_http(
+            laravel::axum::http::Response::from_parts(
+                parts,
+                laravel::axum::body::Body::from(bytes),
+            ),
+        ));
     }
+
+    channel_data["user_id"] = Value::String(prefixed_id);
+    let new_channel_data = serde_json::to_string(&channel_data)?;
+
+    let auth_header = grant
+        .get("auth")
+        .and_then(Value::as_str)
+        .ok_or_else(|| laravel::Error::msg("presence grant missing auth signature"))?;
+    let (auth_key, _) = auth_header
+        .split_once(':')
+        .ok_or_else(|| laravel::Error::msg("malformed presence auth grant"))?;
+
+    let socket_id = pending.socket_id.as_deref().ok_or_else(|| {
+        laravel::Error::msg("missing socket_id while re-signing tenanted presence grant")
+    })?;
+    let channel_name = pending.channel_name.as_deref().ok_or_else(|| {
+        laravel::Error::msg("missing channel_name while re-signing tenanted presence grant")
+    })?;
+
+    let settings = find_reverb_settings_by_key(auth_key).ok_or_else(|| {
+        laravel::Error::msg(format!(
+            "unable to re-sign tenanted presence grant: no configured Reverb connection matches key `{auth_key}`"
+        ))
+    })?;
+
+    let signed = format!("{socket_id}:{channel_name}:{new_channel_data}");
+    let signature = hmac_sha256_hex(settings.secret.as_bytes(), signed.as_bytes());
+    grant["auth"] = Value::String(format!("{}:{signature}", settings.key));
+    grant["channel_data"] = Value::String(new_channel_data);
+
+    let new_bytes = serde_json::to_vec(&grant)?;
+    parts
+        .headers
+        .remove(laravel::axum::http::header::CONTENT_LENGTH);
+    Ok(laravel::http::Response::from_http(
+        laravel::axum::http::Response::from_parts(
+            parts,
+            laravel::axum::body::Body::from(new_bytes),
+        ),
+    ))
 }
 
 fn find_reverb_settings_by_key(key: &str) -> Option<ReverbConnection> {

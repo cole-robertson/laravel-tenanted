@@ -206,7 +206,10 @@ impl<F> Drop for ContextSyncFuture<F> {
 impl<F: Future> Future for ContextSyncFuture<F> {
     type Output = F::Output;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
         if this.ctx_id.is_some() && Context::current().is_some() {
             apply_context_value(&this.key, this.value.as_deref());
@@ -571,7 +574,9 @@ impl TenantManager {
             let tid = clean.clone();
             return tokio::task::spawn_blocking(move || f(&tid))
                 .await
-                .map_err(|e| laravel::Error::msg(format!("tenant exists hook task failed: {e}")))?;
+                .map_err(|e| {
+                    laravel::Error::msg(format!("tenant exists hook task failed: {e}"))
+                })?;
         }
         self.exists(&clean)
     }
@@ -588,11 +593,12 @@ impl TenantManager {
     /// - The tenant's connection pool is pinned in-flight for the duration of `fut` so LRU eviction
     ///   never interrupts active queries or transactions.
     /// - `TenantEntered` and `TenantExited` lifecycle events are dispatched automatically.
-    pub async fn run<F, T>(&self, tenant_id: &str, fut: F) -> laravel::Result<T>
+    pub fn run<F, T>(&self, tenant_id: &str, fut: F) -> impl Future<Output = laravel::Result<T>>
     where
         F: Future<Output = laravel::Result<T>>,
     {
-        self.run_inner(tenant_id, self.config.auto_create, fut).await
+        let fut = Box::pin(fut);
+        self.run_inner(tenant_id, self.config.auto_create, fut)
     }
 
     /// Run an async block strictly scoped to an **already existing** `tenant_id`, NEVER
@@ -601,11 +607,16 @@ impl TenantManager {
     ///
     /// Used by [`crate::TenantQueueMiddleware`] so queued jobs for a deleted tenant fail cleanly
     /// instead of silently recreating the tenant's database.
-    pub async fn run_existing<F, T>(&self, tenant_id: &str, fut: F) -> laravel::Result<T>
+    pub fn run_existing<F, T>(
+        &self,
+        tenant_id: &str,
+        fut: F,
+    ) -> impl Future<Output = laravel::Result<T>>
     where
         F: Future<Output = laravel::Result<T>>,
     {
-        self.run_inner(tenant_id, false, fut).await
+        let fut = Box::pin(fut);
+        self.run_inner(tenant_id, false, fut)
     }
 
     async fn run_inner<F, T>(
@@ -690,7 +701,8 @@ impl TenantManager {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let raw = active_tenant_checked(&self.config.context_key)?.ok_or(TenantedError::NoTenant)?;
+        let raw =
+            active_tenant_checked(&self.config.context_key)?.ok_or(TenantedError::NoTenant)?;
         self.spawn_for(&raw, fut)
     }
 
@@ -804,25 +816,28 @@ impl TenantManager {
     /// Temporarily execute `fut` outside any tenant scope on the central (shared) database
     /// connection — exact sibling of `laravel::model::without_events` and Rails' `without_tenant`.
     /// Restores the outer tenant scope cleanly upon exit.
-    pub async fn without_tenant<F, T>(&self, fut: F) -> laravel::Result<T>
+    pub fn without_tenant<F, T>(&self, fut: F) -> impl Future<Output = laravel::Result<T>>
     where
         F: Future<Output = laravel::Result<T>>,
     {
-        let ctx_key = self.config.context_key.clone();
-        self.db
-            .using_connection(
-                self.landlord_connection.clone(),
-                CURRENT_TENANT.scope(None, ContextSyncFuture::new(ctx_key, None, fut)),
-            )
-            .await
+        let fut = Box::pin(fut);
+        async move {
+            let ctx_key = self.config.context_key.clone();
+            self.db
+                .using_connection(
+                    self.landlord_connection.clone(),
+                    CURRENT_TENANT.scope(None, ContextSyncFuture::new(ctx_key, None, fut)),
+                )
+                .await
+        }
     }
 
     /// Alias for [`Self::without_tenant`] familiar to `spatie/laravel-multitenancy` users.
-    pub async fn landlord<F, T>(&self, fut: F) -> laravel::Result<T>
+    pub fn landlord<F, T>(&self, fut: F) -> impl Future<Output = laravel::Result<T>>
     where
         F: Future<Output = laravel::Result<T>>,
     {
-        self.without_tenant(fut).await
+        self.without_tenant(fut)
     }
 
     /// Explicitly provision and migrate a new tenant database.
@@ -956,7 +971,9 @@ impl TenantManager {
             let lister = Arc::clone(lister);
             let raw_tenants = tokio::task::spawn_blocking(move || lister())
                 .await
-                .map_err(|e| laravel::Error::msg(format!("tenant lister hook task failed: {e}")))??;
+                .map_err(|e| {
+                    laravel::Error::msg(format!("tenant lister hook task failed: {e}"))
+                })??;
             let mut set = BTreeSet::new();
             for raw in raw_tenants {
                 if let Ok(clean) = sanitize_tenant_id(&raw) {
@@ -1161,9 +1178,7 @@ impl TenantManager {
                 self.db.purge(&old_name);
                 self.db.remove_connection(&old_name);
             }
-            let nm = run_lazy
-                && !self.config.migrations.is_empty()
-                && !st.migrated.contains(clean);
+            let nm = run_lazy && !self.config.migrations.is_empty() && !st.migrated.contains(clean);
             (conn, nm, evicted, guard)
         };
 
@@ -1232,7 +1247,10 @@ impl TenantManager {
     /// Return a tenant-scoped storage wrapper around a named `laravel::storage::Disk` (e.g. `"s3"`
     /// or `"local"`), failing closed if no tenant is active or if `"public"` / a publicly-mounted
     /// local disk is requested without `.allow_public_disk()`.
-    pub fn storage_disk(&self, disk_name: &str) -> laravel::Result<crate::storage::TenantedStorage> {
+    pub fn storage_disk(
+        &self,
+        disk_name: &str,
+    ) -> laravel::Result<crate::storage::TenantedStorage> {
         crate::storage::TenantedStorage::for_current_named_disk(
             disk_name,
             &self.config.context_key,
@@ -1363,7 +1381,9 @@ impl TenantManager {
             let tid = clean.clone();
             tokio::task::spawn_blocking(move || deleter(&tid))
                 .await
-                .map_err(|e| laravel::Error::msg(format!("tenant delete hook task failed: {e}")))??;
+                .map_err(|e| {
+                    laravel::Error::msg(format!("tenant delete hook task failed: {e}"))
+                })??;
         } else if let Some(path) = local_sqlite_file_path(&self.config.render_url(&clean)?) {
             let clean_for_fs = clean.clone();
             tokio::task::spawn_blocking(move || -> laravel::Result<()> {
