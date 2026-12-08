@@ -1,6 +1,6 @@
 # Configuration Reference & Real-World Recipes
 
-Every `laravel-tenanted` setting can be configured **from environment variables** (with zero Rust boilerplate via `.with_tenancy_policy(TenantPolicy::access)` or `.with_tenancy()`) or **fluently in code** via `.with_tenancy_using(|t| { ... })`. Code settings always override env defaults.
+Every `laravel-tenanted` setting can be configured **from environment variables** (with zero Rust boilerplate via `.with_tenancy()`) or **fluently in code** via `.with_tenancy_using(|t| { ... })`. Code settings always override env defaults.
 
 ---
 
@@ -9,9 +9,8 @@ Every `laravel-tenanted` setting can be configured **from environment variables*
 | Variable | Default | Purpose |
 |---|---|---|
 | `TENANT_DATABASE_URL` | `sqlite://storage/tenants/{tenant}/main.sqlite3?mode=rwc` | Per-tenant database URL template. Must contain `{tenant}` (or `%{tenant}`). Alias: `TENANT_DATABASE_URL_TEMPLATE`. |
-| `TENANT_SESSION_KEY` | `tenant` | Default zero-config signed Laravel session key (used when neither `TENANT_BASE_DOMAIN` nor `TENANT_HEADER` is set). Automatically attached to both `web` and `api` middleware groups. |
-| `TENANT_BASE_DOMAIN` | *(unset)* | When set, overrides the default session resolver with wildcard subdomain routing (`acme.<domain>`) and auto-configures `TrustHosts` for `<domain>` and `*.<domain>`. (Note: `APP_URL` is still used for Reverb `allowed_origins` hardening, not to implicitly enable subdomain tenancy.) |
-| `TENANT_HEADER` | *(unset)* | When set (and `TENANT_BASE_DOMAIN` is unset), overrides the default session resolver with an HTTP header resolver (e.g. `X-Tenant-ID`). When combined with `TENANT_BASE_DOMAIN`, acts as an explicit header fallback. |
+| `TENANT_BASE_DOMAIN` | Inferred from `APP_URL` host (if non-loopback) | Base domain for wildcard subdomain routing (`acme.<domain>`). Auto-configures `TrustHosts` for `<domain>` and `*.<domain>`. |
+| `TENANT_HEADER` | `x-tenant-id` (when no `TENANT_BASE_DOMAIN`) / disabled (when subdomain active) | HTTP header tenant resolver (or explicit header fallback alongside `TENANT_BASE_DOMAIN`). Set to empty (`TENANT_HEADER=`) to disable header resolution completely. |
 | `TENANT_REQUIRE` | `true` | Fail-closed guard: queries on tenanted models outside a tenant scope fail with `NoTenant` instead of hitting a shared DB. |
 | `TENANT_AUTO_CREATE` | `false` when `APP_ENV=production`, `true` otherwise | Automatically create & migrate a tenant DB on first request. Keep `false` in production so bot traffic cannot create DBs. |
 | `TENANT_MAX_OPEN` | `64` | Maximum open tenant connection pools cached in the LRU pool before least-recently-used idle pools are evicted. |
@@ -40,22 +39,15 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 
 | Method | Signature | What it does |
 |---|---|---|
-| `session` | `t.session("tenant")` | Resolves tenants from a signed Laravel session key (the zero-config default is `"tenant"`). Automatically runs on BOTH `web` (after `StartSession`) and `api` middleware groups. Pair with `.authorize_policy(...)` / `.authorize_tenant(...)`, which re-checks membership on every request, or opt out with `.trust_signed_session()`. |
-| `path_prefix` | `t.path_prefix("/orgs")` | Resolves tenants from a URL path prefix (`/orgs/{slug}` and `/orgs/{slug}/...`). Normalizes leading/trailing slashes, leaves non-matching paths (`/login`, `/orgs`) untenanted, rejects empty/traversal slugs with `400`, and automatically attaches to `web` + `api` middleware groups. Pair with `.authorize_policy(...)` / `.authorize_tenant(...)` or `.allow_public_tenants()`. |
-| `subdomain` | `t.subdomain("yourapp.com")` | Resolves `<tenant>.yourapp.com` and registers `TrustHosts` for `yourapp.com` + `*.yourapp.com`. |
+| `subdomain` | `t.subdomain("myapp.com")` | Resolves `<tenant>.myapp.com` and registers `TrustHosts` for `myapp.com` + `*.myapp.com`. |
 | `subdomain_only` | `t.subdomain_only()` | Disables any HTTP header fallback so only subdomains resolve tenants (already the default on `t.subdomain(...)`). |
 | `with_header_fallback` | `t.with_header_fallback("x-tenant-id")` | Explicitly opts in to an HTTP header fallback when subdomain resolution does not match (e.g. local dev or trusted API gateway). |
-| `header` | `t.header("X-Tenant-ID")` | Resolves tenants from a custom HTTP header. |
-| `resolve_tenant` | `t.resolve_tenant(\|req\| ...)` | Custom tenant resolver closure (e.g. custom host map or composite lookup). Untrusted by default — pair with `.authorize_policy(...)` / `.authorize_tenant(...)` or `.allow_public_tenants()`. |
-| `authorize_policy` | `t.authorize_policy(TenantPolicy::access)` | Middleware-level tenant authorizer powered by a native `#[laravel::auth::policy]` method (`(&User, &str)` or `(Option<&User>, &str)`, sync or async, returning `bool`, `Access`, or `laravel::Result` of either — zero turbofish). Runs `request.can(ability, tenant)` on the central/landlord DB BEFORE opening the target tenant's DB, maps denials & guests to `404 Not Found`, and automatically attaches `ResolveTenantMiddleware` to both `web` (after `StartSession`) and `api` middleware groups. Also available as a 1-liner: `Application::configure().with_tenancy_policy(TenantPolicy::access)`. |
-| `authorize_tenant` | `t.authorize_tenant(async \|req: &Request, tenant: &str\| { ... })` | Middleware-level tenant authorizer running on the central/landlord DB AFTER `sanitize_tenant_id` and BEFORE opening the target tenant's DB. Accepts inline async closures, named `async fn`s, or `TenantAuthorizer` structs returning `bool`, `()`, `Option<Response>`, or `TenantAuthDecision`. Also reused automatically by `TenantedChannelsExt` (`POST /broadcasting/auth`) and `laravel_tenanted::authorize_request`. |
-| `allow_public_tenants` | `t.allow_public_tenants()` | Explicitly opts in to allowing tenant resolution without `.authorize_tenant(...)` (for public multi-tenant storefronts, docs, or demos). Without either, the app refuses to boot with `APP_ENV=production` and refuses tenant requests with `500 MissingTenantAuthorizer` elsewhere. |
-| `trust_signed_session` | `t.trust_signed_session()` | `session(...)` only: enter the session's tenant without an authorizer. Revoked memberships keep access until the session changes — prefer `.authorize_tenant(...)`. |
+| `header` | `t.header("x-tenant-id")` | Resolves tenants from a custom HTTP header. |
+| `session` | `t.session("active_org")` | Resolves tenants from a Laravel session key (ideal for SaaS org switchers). Automatically runs on the `web` middleware group after `StartSession`. |
+| `resolve_tenant` | `t.resolve_tenant(\|req\| Box::pin(async move { ... }))` | Custom async tenant resolver closure (e.g. custom customer domains, JWT claims, API keys). |
 | `ignore_subdomains` | `t.ignore_subdomains(["www", "api", "admin", "status"])` | Subdomains treated as central/untenanted (defaults to `["www", "api", "admin"]`). |
 | `require_http_tenant` | `t.require_http_tenant()` | Rejects every HTTP request without a resolved tenant (`400` / `404`), instead of leaving public routes untenanted. |
-| `on_web_middleware` | `t.on_web_middleware()` | Attaches tenant middleware to the `web` group (after sessions/cookies). Note: leaves `/api/...` routes unscoped — use `.on_web_and_api_middleware()` when your app serves both web and API routes. |
-| `on_api_middleware` | `t.on_api_middleware()` | Attaches tenant middleware to the `api` middleware group. |
-| `on_web_and_api_middleware` | `t.on_web_and_api_middleware()` | Attaches `ResolveTenantMiddleware` (with the same `authorize_tenant` hook) to BOTH the `web` and `api` middleware groups in one call. |
+| `on_web_middleware` | `t.on_web_middleware()` | Attaches tenant middleware to the `web` group (after sessions/cookies) instead of global middleware. |
 | `middleware` | `t.middleware(custom_mw)` | Replaces the auto-configured `ResolveTenantMiddleware` with a hand-built instance. |
 | `without_http_middleware` | `t.without_http_middleware()` | Disables automatic HTTP middleware registration (e.g. pure worker/CLI binaries or route-group-only middleware). |
 | `without_auto_trust_hosts` | `t.without_auto_trust_hosts()` | Opts out of automatic `TrustHosts` registration when managing `TrustHosts` yourself. |
@@ -95,13 +87,13 @@ Every method available inside `Application::configure().with_tenancy_using(|t| {
 
 ### Recipe A — Laravel Cloud + `laravel-litebucket` Auto-Setup (Zero Postgres, Zero Disk)
 
-Run database-per-tenant SQLite on **stateless Laravel Cloud containers** with zero Postgres server and zero persistent disk. Attach a Laravel Cloud Object Storage (Cloudflare R2) bucket to your environment and Laravel Cloud automatically injects `FILESYSTEM_ENDPOINT`, `FILESYSTEM_BUCKET`, `FILESYSTEM_ACCESS_KEY_ID`, `FILESYSTEM_SECRET_ACCESS_KEY`, and `FILESYSTEM_REGION` — `laravel-litebucket` discovers them automatically with **zero S3 credentials to copy-paste**.
+Run database-per-tenant SQLite on **stateless Laravel Cloud containers** with zero Postgres server and zero persistent disk. Attach a Laravel Cloud Object Storage (Cloudflare R2) bucket to your environment and Laravel Cloud automatically injects `LARAVEL_CLOUD_DISK_CONFIG` (or `FILESYSTEM_*`) — `laravel-litebucket` discovers it automatically with **zero S3 credentials to copy-paste** (use `LITEBUCKET_DISK=<name>` to pick a non-default attached bucket).
 
 Set just two variables in your Laravel Cloud environment:
 
 ```dotenv
-LITEBUCKET_VFS=1
-LITEBUCKET_ENCRYPTION_KEY=pass:replace-with-a-strong-secret-passphrase
+DATABASE_URL=litebucket://central/main
+LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>
 ```
 
 **`Cargo.toml`:**
@@ -109,11 +101,11 @@ LITEBUCKET_ENCRYPTION_KEY=pass:replace-with-a-strong-secret-passphrase
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
-laravel-tenanted = "0.5"
-laravel-litebucket = "0.2"
+laravel-tenanted = "0.2"
+laravel-litebucket = "0.4"
 ```
 
-**`src/config/database.rs`** — strict zero-RPO central DB in R2 when `LITEBUCKET_VFS=1`, plain local SQLite in dev/tests:
+**`src/config/database.rs`** — strict zero-RPO central DB in R2 when `DATABASE_URL=litebucket://...` (or `DB_CONNECTION=litebucket`) is active, plain local SQLite in dev/tests:
 
 ```rust
 use laravel::config::database::{ConnectionConfig, Database};
@@ -122,12 +114,8 @@ use laravel::config::{self, Env};
 #[config::section]
 fn database(env: &Env) -> Database {
     let mut database = Database::from_env(env);
-    let use_litebucket = env
-        .get::<String>("LITEBUCKET_VFS")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
 
-    let central_url = if use_litebucket {
+    let central_url = if laravel_litebucket::is_cloud_mode() {
         // Strict mode: every central auth/org commit is durable in R2 before returning
         laravel_litebucket::database_url_strict("central/main")
     } else {
@@ -142,7 +130,7 @@ fn database(env: &Env) -> Database {
 }
 ```
 
-**`src/app.rs`** — 1-line `t.litebucket_from_env()` wires tenant URLs, per-tenant HKDF encryption, existence checks, discovery, and GDPR shred hooks when `LITEBUCKET_VFS=1`, while keeping local SQLite for `cargo test` and local dev:
+**`src/app.rs`** — 1-line `t.litebucket_from_env()` wires tenant URLs, per-tenant HKDF encryption, existence checks, discovery, and GDPR shred hooks when `DATABASE_URL=litebucket://...` is active, while keeping local SQLite for `cargo test` and local dev:
 
 ```rust
 use laravel::foundation::ApplicationBuilder;
@@ -235,7 +223,7 @@ Application::configure()
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenanted = { version = "0.5", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
 ```
 
 ```rust

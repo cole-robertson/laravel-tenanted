@@ -45,11 +45,11 @@ When serving `<tenant>.myapp.com`:
 
 If you deploy on **Laravel Cloud** and want database-per-tenant SQLite **without paying for a Postgres cluster or mounting a disk**:
 
-1. **Attach a Laravel Cloud Object Storage (R2) bucket** to your environment. Laravel Cloud automatically injects `FILESYSTEM_ENDPOINT`, `FILESYSTEM_BUCKET`, `FILESYSTEM_ACCESS_KEY_ID`, `FILESYSTEM_SECRET_ACCESS_KEY`, and `FILESYSTEM_REGION`. `laravel-litebucket` discovers all of them automatically — **zero S3 credentials to copy-paste**.
+1. **Attach a Laravel Cloud Object Storage (R2) bucket** to your environment. Laravel Cloud automatically injects `LARAVEL_CLOUD_DISK_CONFIG` (or `FILESYSTEM_*`). `laravel-litebucket` discovers it automatically — **zero S3 credentials to copy-paste** (use `LITEBUCKET_DISK=<name>` to select a non-default attached bucket).
 2. **Set two environment variables** in Laravel Cloud:
    ```dotenv
-   LITEBUCKET_VFS=1
-   LITEBUCKET_ENCRYPTION_KEY=pass:your-strong-secret-passphrase
+   DATABASE_URL=litebucket://central/main
+   LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>
    ```
 3. **Wire `.with_litebucket()` + `t.litebucket_from_env()`:**
    ```rust
@@ -67,14 +67,14 @@ If you deploy on **Laravel Cloud** and want database-per-tenant SQLite **without
    ```
 4. **Use strict durability for central auth/org tables** in `src/config/database.rs`:
    ```rust
-   let central_url = if std::env::var("LITEBUCKET_VFS").as_deref() == Ok("1") {
+   let central_url = if laravel_litebucket::is_cloud_mode() {
        laravel_litebucket::database_url_strict("central/main")
    } else {
        "sqlite://storage/database/central.sqlite3?mode=rwc".to_owned()
    };
    ```
 
-When Laravel Cloud stops, hibernates, or redeploys your container, the fresh cold pod boots in ~1 second from zero local disk and hydrates both `central/main` and every `tenants/<slug>/main` database directly from your R2 bucket with per-tenant HKDF AES-256-GCM encryption. See the [Configuration Reference](configuration.md) and [litebucket.dev](https://litebucket.dev) for full details.
+When Laravel Cloud stops, hibernates, or redeploys your container, the fresh cold pod boots in ~1 second from zero local disk (1-RTT LZ4 inline boot for `<= 256 KB` tenant DBs, parallel RAM-first warmup for larger DBs) and hydrates both `central/main` and every `tenants/<slug>/main` database directly from your R2 bucket with per-tenant HKDF AES-256-GCM encryption. See the [Configuration Reference](configuration.md) and [litebucket.dev](https://litebucket.dev) for full details.
 
 ---
 
@@ -119,14 +119,11 @@ docker run -d --name my-saas \
 
 ## 6. Production Checklist
 
-- **Configure middleware-level tenant authorization** — Wire `.authorize_tenant(...)` for every resolver, `.session("active_org")` included (runs on the central DB BEFORE opening the target tenant's database on every request, rejecting unauthorized callers with `404` without hydrating victim DBs). Without it (or an explicit `.allow_public_tenants()` / `.trust_signed_session()`), the app **refuses to boot with `APP_ENV=production`** — laravel-rust's default when `APP_ENV` is unset.
-- **Cover BOTH `web` and `api` routes** — If your app serves both Inertia/session web routes and Bearer-token `/api/...` routes, use `.on_web_and_api_middleware()` instead of `.on_web_middleware()` (which leaves `/api/...` unscoped), and verify full coverage in CI with `laravel_tenanted::testing::TenantIsolationAudit`.
-- **Use fail-closed tenant broadcasting** — Register private/presence channels via `TenantedChannelsExt` (`channel.tenanted_private(...)` / `tenanted_presence(...)`) and publish via `laravel_tenanted::broadcast::private(...)` / `topic(...)` so WebSocket and SSE channels reuse your `.authorize_tenant(...)` hook and can never collide across tenants.
 - **Keep fail-closed mode enabled** — `.with_tenancy()` enables `require_tenant` by default (or call `TenantConfig::require_tenant()` if registering manually), guaranteeing no controller, job, or command can accidentally query a tenanted model outside a tenant scope.
 - **Keep `.auto_create(false)` in production** — `.with_tenancy()` sets `auto_create(false)` automatically when `APP_ENV=production`, preventing random bots hitting `spam1234.myapp.com` from creating thousands of empty tenant databases on disk! Provision customers explicitly during onboarding via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
 - **Size `max_open_tenants`** — Each open SQLite pool keeps a handful of file descriptors (`max_connections_per_tenant`) and SQLite page cache in RAM. `64`–`256` works smoothly on 512 MB–2 GB containers; raise `ulimit -n` if you run higher.
 - **Run eager migrations on deploy** — Execute `my-saas tenant:migrate --all` as a release/pre-start hook so every tenant schema is upgraded before traffic hits.
 - **Isolate your cache** — `.with_tenancy()` automatically registers the in-memory `"tenanted"` default cache store (`tenant:{id}:*`). For multi-instance deployments sharing **Redis**, wrap it with `laravel_tenanted::cache_store("redis")?` (or `TenantedCacheStore::new(redis_store)`).
 - **Backups & offboarding:**
-  - For local SQLite, back up `/data/tenants/` continuously (e.g. `litebucket replicate --tenants-dir /data/tenants --per-tenant-key` or Litestream) — every tenant is an independent `.sqlite3` file you can restore or export individually!
+  - For local SQLite, back up `/data/tenants/` continuously (e.g. `litebucket replicate /data --tenants-dir /data/tenants` or Litestream; per-tenant HKDF encryption is automatic when `LITEBUCKET_ENCRYPTION_KEY` is set) — every tenant is an independent `.sqlite3` file you can restore or export individually!
   - For GDPR / customer offboarding, run `my-saas tenant:delete <tenant> --force` (or wire `TenantConfig::on_delete` to `DROP DATABASE` / `litebucket shred`).
