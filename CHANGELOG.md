@@ -2,6 +2,16 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.5.1] - 2026-12-08
+
+### Added & Security Hardening
+- **First-class long-lived SSE revocation & sub-resource scoping guard (`TenantedSseGuard`, `SseAccess<S>`, `SseGuardConfig`)**:
+  - Added `TenantedSseGuard::new` / `for_current_tenant` / `new_with_manager` (re-exported at crate root) so open `EventStream` connections continuously re-verify tenant existence (`TenantManager::exists_async`) and user authorization on configurable intervals, low-frequency events, and heartbeats — failing closed immediately when grants are revoked, a user is blocked/deleted, the `TenantManager` is unavailable, or the tenant is deleted (including races at stream construction).
+  - Supports sub-tenant resource filtering via `SseAccess::Scoped(S)` + `guard.allows(...)` so resource-scoped grantees on a tenant-level SSE channel can never receive events for restricted sub-resources.
+- **Fail-closed `POST /broadcasting/auth` support for `t.path_prefix(...)` apps**:
+  - `TenantedBroadcastMiddleware` now supports path-prefix tenancy (`uses_path_prefix`) on Reverb's fixed `POST /broadcasting/auth` endpoint by strictly extracting `<tenant_id>` from `private-tenant.<tid>.*` / `presence-tenant.<tid>.*` (and cache variants) and running `manager.authorize_request(&request, &tid)` before any handler or tenant DB runs, while continuing to reject unscoped channels, cross-tenant channels, and subdomain apex-host requests with `403 Forbidden`.
+- **Docs & skill**: Documented `TenantedSseGuard`, `path_prefix` `/broadcasting/auth`, and sub-tenant/resource-scoped authorization requirements on tenant-wide Reverb channels in `docs/queues-cache-and-events.md` and `skills/laravel-tenanted/SKILL.md`.
+
 ## [0.5.0] - 2026-12-07
 
 ### Breaking Changes
