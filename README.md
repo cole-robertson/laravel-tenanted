@@ -147,7 +147,7 @@ cargo run -- tenant:list
 
 ## Full-Stack Isolation Out of the Box
 
-- **Raw tenant connections** — inside `laravel_tenanted::using_tenant("acme", async { ... })` blocks or tenant handlers, normal models and `laravel::db::table(...)` route automatically; when you need an explicit `AnyConnection` handle, call `laravel_tenanted::connection().await?` (not `laravel::db::connection("tenant")`, since pools are registered dynamically as `tenant_<id>`).
+- **Raw tenant connections** — inside `laravel_tenanted::using_tenant("acme", async { ... })` blocks or tenant handlers, normal models and `laravel::db::table(...)` route automatically; when you need an explicit `Connection` handle, call `laravel_tenanted::connection().await?` (not `laravel::db::connection("tenant")`, since pools are registered dynamically as `tenant_<id>`).
 - **Central (shared) models** — pin shared tables to `"central"` and query them anywhere:
   ```rust
   #[model(connection = "central")]

@@ -1,6 +1,6 @@
 # laravel-tenanted
 
-> Structural multi-tenancy (database-per-tenant) for Laravel for Rust (`laravel-rust 0.2`). Every customer gets an isolated database with vanilla `laravel-rust` models, fail-closed safety, and zero `tenant_id` columns on tenant tables.
+> Structural multi-tenancy (database-per-tenant) for Laravel for Rust (`laravel-rust 0.3`). Every customer gets an isolated database with vanilla `laravel-rust` models, fail-closed safety, and zero `tenant_id` columns on tenant tables.
 
 - Crate: https://crates.io/crates/laravel-tenanted
 - Docs: https://tenanted.dev

@@ -924,7 +924,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
             "tenant.acme.live-volume.1"
         );
         assert_eq!(
-            laravel_tenanted::broadcast::private_for("acme", "orders.1")?.into_wire_name(),
+            laravel_tenanted::broadcast::wire_name(&laravel_tenanted::broadcast::private_for("acme", "orders.1")?),
             "private-tenant.acme.orders.1"
         );
 
@@ -933,7 +933,7 @@ async fn broadcast_channels_topics_and_tenanted_channel_auth_fail_closed() {
             create!(SecretDoc { title: "ACME-SITE-1" }).await?;
             let ch = laravel_tenanted::broadcast::private("live-volume.1")?;
             assert_eq!(ch.name(), "tenant.acme.live-volume.1");
-            assert_eq!(ch.into_wire_name(), "private-tenant.acme.live-volume.1");
+            assert_eq!(laravel_tenanted::broadcast::wire_name(&ch), "private-tenant.acme.live-volume.1");
             laravel_tenanted::broadcast::topic("live-volume.1")
         })
         .await?;

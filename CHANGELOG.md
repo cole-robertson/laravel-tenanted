@@ -2,6 +2,13 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.6.0] - 2026-12-08
+
+### Breaking Changes
+- **Upgraded to `laravel-rust 0.3`**:
+  - Migrated database types from `laravel::db::AnyConnection` / `laravel::db::AnyTransaction` to `laravel::db::Connection` / `laravel::db::Transaction` (and `laravel::db::AssertSqlSafe`).
+  - Added `laravel_tenanted::broadcast::wire_name(&Channel)` helper replacing removed `Channel::into_wire_name()`.
+
 ## [0.5.2] - 2026-12-08
 
 ### Performance & Reliability

@@ -320,11 +320,11 @@ async fn broadcast_presence_prefixes_member_id_private_cache_and_public_channel_
 
             let pc = laravel_tenanted::broadcast::private_cache("dashboard.main")?;
             assert_eq!(
-                pc.into_wire_name(),
+                laravel_tenanted::broadcast::wire_name(&pc),
                 "private-cache-tenant.acme.dashboard.main"
             );
             let prc = laravel_tenanted::broadcast::presence_cache("room.1")?;
-            assert_eq!(prc.into_wire_name(), "presence-cache-tenant.acme.room.1");
+            assert_eq!(laravel_tenanted::broadcast::wire_name(&prc), "presence-cache-tenant.acme.room.1");
             Ok(())
         })
         .await

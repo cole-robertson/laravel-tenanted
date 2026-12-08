@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::db::schema::Blueprint;
 use serde::Serialize;
 
@@ -14,11 +14,11 @@ use crate::error::{TenantedError, sanitize_tenant_id};
 /// Boxed future returned by a transactional tenant migration closure.
 pub type MigrationFuture<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
 
-/// Transactional migration callback taking `&mut laravel::db::AnyTransaction<'_>` so you can use
+/// Transactional migration callback taking `&mut laravel::db::Transaction<'_>` so you can use
 /// `tx.schema().create(...)`, `tx.schema().alter(...)`, or `tx.query(...)` with full Laravel
 /// schema blueprints.
 pub type MigrationFn =
-    Arc<dyn for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync>;
+    Arc<dyn for<'a, 'b> Fn(&'a mut Transaction<'b>) -> MigrationFuture<'a> + Send + Sync>;
 
 /// Custom hook that lists all provisioned tenant IDs (for `tenant:list` and `tenant:migrate --all`).
 pub type TenantListerFn = Arc<dyn Fn() -> laravel::Result<Vec<String>> + Send + Sync>;
@@ -52,7 +52,7 @@ impl TenantMigration {
         }
     }
 
-    /// Create a named migration backed by a transactional `laravel::db::AnyTransaction` closure —
+    /// Create a named migration backed by a transactional `laravel::db::Transaction` closure —
     /// ideal for using native `tx.schema().create("invoices", |table| { ... }).await` blueprints.
     ///
     /// ```rust,ignore
@@ -69,7 +69,7 @@ impl TenantMigration {
     /// ```
     pub fn schema<F>(name: impl Into<String>, f: F) -> Self
     where
-        F: for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
+        F: for<'a, 'b> Fn(&'a mut Transaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
     {
         Self {
             name: name.into(),
@@ -428,10 +428,10 @@ impl TenantConfig {
         self
     }
 
-    /// Add a named migration using a native `laravel::db::AnyTransaction` schema blueprint closure.
+    /// Add a named migration using a native `laravel::db::Transaction` schema blueprint closure.
     pub fn schema_migration<F>(mut self, name: impl Into<String>, f: F) -> Self
     where
-        F: for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
+        F: for<'a, 'b> Fn(&'a mut Transaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
     {
         self.migrations.push(TenantMigration::schema(name, f));
         self

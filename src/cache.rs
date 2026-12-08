@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use laravel::cache::{CacheManager, MemoryStore, Repository, Store};
 use laravel::context::Context;
-use laravel::db::{AnyConnection, DatabaseManager, Driver, col};
+use laravel::db::{Connection, DatabaseManager, Driver, col};
 use laravel::time::ZonedDateTimeArithmetic;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -143,7 +143,7 @@ impl DurableEpochStore {
         }
     }
 
-    fn connection(&self) -> laravel::Result<AnyConnection> {
+    fn connection(&self) -> laravel::Result<Connection> {
         if self.connection_name.is_empty() || self.connection_name == NO_TENANT_CONNECTION {
             return Err(laravel::Error::msg("no central/landlord database connection configured"));
         }
@@ -172,7 +172,7 @@ impl DurableEpochStore {
         self.ensure_table(&conn).await
     }
 
-    async fn ensure_table(&self, conn: &AnyConnection) -> laravel::Result<()> {
+    async fn ensure_table(&self, conn: &Connection) -> laravel::Result<()> {
         if self.table_ready.load(Ordering::Acquire) {
             return Ok(());
         }

@@ -275,13 +275,25 @@ pub fn public_for(tenant: &str, name: &str) -> laravel::Result<Channel> {
     Channel::public(logical)
 }
 
+/// Return the Pusher/Reverb wire name of a [`Channel`]
+/// (`""` for public, `"private-"` for private, `"presence-"` for presence).
+#[must_use]
+pub fn wire_name(channel: &Channel) -> String {
+    let prefix = match channel.kind() {
+        ChannelKind::Public => "",
+        ChannelKind::Private => "private-",
+        ChannelKind::Presence => "presence-",
+    };
+    format!("{prefix}{}", channel.name())
+}
+
 /// Verify that a `laravel::broadcast::Channel` is safe to publish in a multi-tenant app:
 /// - Rejects [`ChannelKind::Public`] unless `.allow_public_broadcast_channel()` is enabled.
 /// - Enforces Reverb's 164-byte wire length limit.
 /// - Requires the channel name to be scoped to the currently active tenant (`tenant.<id>.` or
 ///   `cache-tenant.<id>.`), failing closed with [`TenantedError::NoTenant`] if no tenant is active.
 pub fn guard_channel(channel: &Channel) -> laravel::Result<()> {
-    let wire = channel.clone().into_wire_name();
+    let wire = wire_name(channel);
     ensure_wire_length(&wire)?;
     if channel.kind() == ChannelKind::Public && !public_channels_allowed() {
         return Err(TenantedError::PublicBroadcastChannelDisallowed { channel: wire }.into());
@@ -1711,10 +1723,7 @@ mod tests {
         // 164 bytes exact for private channel: "private-" (8) + "tenant.acme." (12) + 144 = 164
         let ok_suffix = "a".repeat(144);
         assert_eq!(
-            private_for("acme", &ok_suffix)
-                .unwrap()
-                .into_wire_name()
-                .len(),
+            wire_name(&private_for("acme", &ok_suffix).unwrap()).len(),
             164
         );
         // 165 bytes -> rejected
@@ -1724,10 +1733,7 @@ mod tests {
         // private-cache-tenant.acme. is 26 bytes -> 138 bytes suffix fits, 139 fails
         let ok_cache = "b".repeat(138);
         assert_eq!(
-            private_cache_for("acme", &ok_cache)
-                .unwrap()
-                .into_wire_name()
-                .len(),
+            wire_name(&private_cache_for("acme", &ok_cache).unwrap()).len(),
             164
         );
         assert!(private_cache_for("acme", &"b".repeat(139)).is_err());

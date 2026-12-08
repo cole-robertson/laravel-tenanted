@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use laravel::config::reverb::ClientEvents;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::db::schema::Blueprint;
 use laravel::foundation::ApplicationBuilder;
 
@@ -469,10 +469,10 @@ impl TenancyBuilder {
         self
     }
 
-    /// Add a transactional migration closure taking `&mut AnyTransaction<'_>`.
+    /// Add a transactional migration closure taking `&mut Transaction<'_>`.
     pub fn schema_migration<F>(&mut self, name: impl Into<String>, f: F) -> &mut Self
     where
-        F: for<'a, 'b> Fn(&'a mut AnyTransaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
+        F: for<'a, 'b> Fn(&'a mut Transaction<'b>) -> MigrationFuture<'a> + Send + Sync + 'static,
     {
         let cfg = std::mem::replace(&mut self.config, TenantConfig::new(""));
         self.config = cfg.schema_migration(name, f);

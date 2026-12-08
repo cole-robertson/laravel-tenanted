@@ -96,7 +96,7 @@ laravel_tenanted::for_each_in(["acme", "globex"], |tenant| async move {
 }).await?;
 ```
 
-> **Need a raw `AnyConnection` handle inside `using_tenant(...)`?** Call `laravel_tenanted::connection().await?` — **do not** call `laravel::db::connection("tenant")`. Tenant pools are registered dynamically under `tenant_<id>` (e.g. `"tenant_acme"`) and routed automatically via `using_connection`, so there is no static connection named `"tenant"`:
+> **Need a raw `Connection` handle inside `using_tenant(...)`?** Call `laravel_tenanted::connection().await?` — **do not** call `laravel::db::connection("tenant")`. Tenant pools are registered dynamically under `tenant_<id>` (e.g. `"tenant_acme"`) and routed automatically via `using_connection`, so there is no static connection named `"tenant"`:
 >
 > ```rust
 > laravel_tenanted::using_tenant("acme", async {

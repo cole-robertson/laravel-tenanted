@@ -66,7 +66,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use laravel::context::Context;
-use laravel::db::{AnyConnection, Builder};
+use laravel::db::{Connection, Builder};
 
 pub use broadcast::{
     SseAccess, SseGuardConfig, TenantedBroadcastMiddleware, TenantedChannelsExt, TenantedSseGuard,
@@ -335,9 +335,9 @@ where
     }
 }
 
-/// Obtain the native `laravel::db::AnyConnection` for the currently active tenant (or fail with
+/// Obtain the native `laravel::db::Connection` for the currently active tenant (or fail with
 /// [`TenantedError::NoTenant`] / [`TenantedError::TenantContextMismatch`]).
-pub async fn connection() -> laravel::Result<AnyConnection> {
+pub async fn connection() -> laravel::Result<Connection> {
     let mgr = manager::resolve_manager().await?;
     let tid =
         manager::active_tenant_checked(&mgr.config.context_key)?.ok_or(TenantedError::NoTenant)?;
@@ -396,7 +396,7 @@ pub fn storage_disk(disk_name: &str) -> laravel::Result<TenantedStorage> {
 }
 
 /// Explicitly provision and migrate a new tenant database.
-pub async fn create(tenant_id: &str) -> laravel::Result<AnyConnection> {
+pub async fn create(tenant_id: &str) -> laravel::Result<Connection> {
     let mgr = manager::resolve_manager().await?;
     mgr.create(tenant_id).await
 }

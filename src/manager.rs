@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use laravel::config::database::ConnectionConfig;
 use laravel::context::Context;
-use laravel::db::{AnyConnection, Builder, DatabaseManager};
+use laravel::db::{Connection, Builder, DatabaseManager};
 
 use crate::cache::{DurableEpochStore, TenantCacheEpochs};
 use crate::config::{MigrationKind, TenantConfig, TenantMigration, TenantPoolStats};
@@ -844,7 +844,7 @@ impl TenantManager {
     ///
     /// Serialized per tenant so concurrent duplicate creations always return exactly one `Ok` and
     /// `TenantedError::TenantAlreadyExists` (`409`) for all losers.
-    pub async fn create(&self, tenant_id: &str) -> laravel::Result<AnyConnection> {
+    pub async fn create(&self, tenant_id: &str) -> laravel::Result<Connection> {
         let clean = sanitize_tenant_id(tenant_id)?;
         let _tlock = self.lock_tenant(&clean).await;
 
@@ -991,10 +991,10 @@ impl TenantManager {
         self.list_tenants()
     }
 
-    /// Obtain a native `laravel::db::AnyConnection` for `tenant_id`.
+    /// Obtain a native `laravel::db::Connection` for `tenant_id`.
     /// Registers the connection dynamically in `DatabaseManager` if not yet open, applies lazy
     /// migrations once, and evicts idle least-recently-used tenants if `max_open_tenants` is exceeded.
-    pub async fn connection(&self, tenant_id: &str) -> laravel::Result<AnyConnection> {
+    pub async fn connection(&self, tenant_id: &str) -> laravel::Result<Connection> {
         let clean = sanitize_tenant_id(tenant_id)?;
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
 
@@ -1046,7 +1046,7 @@ impl TenantManager {
         clean: &str,
         run_lazy: bool,
         pin: bool,
-    ) -> laravel::Result<(AnyConnection, Option<InFlightGuard<'_>>)> {
+    ) -> laravel::Result<(Connection, Option<InFlightGuard<'_>>)> {
         let conn_name = format!("{}{}", self.config.connection_prefix, clean);
         if conn_name == self.landlord_connection {
             return Err(laravel::Error::msg(format!(
@@ -1567,7 +1567,7 @@ fn scan_local_sqlite_tenants(template: &str) -> Option<Vec<String>> {
 /// Apply pending tenant migrations inside transactions and record them in the standard Laravel
 /// `migrations(id, migration, batch)` table.
 async fn run_migrations(
-    conn: &AnyConnection,
+    conn: &Connection,
     tenant: &str,
     migrations: &[TenantMigration],
 ) -> laravel::Result<Vec<String>> {
@@ -1624,7 +1624,7 @@ async fn run_migrations(
                         tx.query(*sql).statement().await?;
                     }
                     MigrationKind::Sql(std::borrow::Cow::Owned(sql)) => {
-                        tx.query(laravel::db::sqlx::AssertSqlSafe(sql.clone()))
+                        tx.query(laravel::db::AssertSqlSafe(sql.clone()))
                             .statement()
                             .await?;
                     }

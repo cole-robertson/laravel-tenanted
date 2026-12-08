@@ -35,7 +35,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 1. **Structural isolation, NOT row-level `tenant_id`:**
    - Do **not** add `tenant_id` columns or manual `WHERE tenant_id = ?` filters to tenanted models (`Project`, `Invoice`, etc.).
    - Write vanilla `#[model]`, `create!`, `Model::query()`, `db::table()`, `db::transaction()`, Route Model Binding, and DB validation rules (`unique` / `exists`). `DatabaseManager::using_connection` routes them automatically inside the active tenant scope.
-   - When you need an explicit `AnyConnection` handle inside `using_tenant(...)` / `run(...)` blocks, call `laravel_tenanted::connection().await?` — **never** `laravel::db::connection("tenant")`, because tenant pools are registered dynamically as `tenant_<id>`.
+   - When you need an explicit `Connection` handle inside `using_tenant(...)` / `run(...)` blocks, call `laravel_tenanted::connection().await?` — **never** `laravel::db::connection("tenant")`, because tenant pools are registered dynamically as `tenant_<id>`.
 2. **Pin shared/central models explicitly:**
    - Any model stored in the central/landlord database (`User`, `Organization`, `OrganizationMembership`, billing/plans) **must** declare `#[model(connection = "central")]` and configure `.central_connection("central")` on `TenancyBuilder`.
    - When querying a central-only model or running code outside a tenant scope, use `#[model(connection = "central")]` or `laravel_tenanted::without_tenant(async { ... }).await`.
@@ -44,7 +44,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
    - Keep `.auto_create(false)` in production (default when `APP_ENV=production`) so bot traffic to random subdomains cannot create databases. Provision explicitly via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
    - **Reverb & sub-tenant broadcast channels:** Always use `laravel_tenanted::broadcast::private(...)` / `presence(...)` and `ch.tenanted_private(...)` / `ch.tenanted_presence(...)`. `TenantedBroadcastMiddleware` enforces fail-closed tenant scoping on `POST /broadcasting/auth` (including for `t.path_prefix(...)` apps). If your app also has resource-scoped users (e.g. site/project-scoped grants who can enter a tenant for one site only), **never** use `|| async { true }` on tenant-wide channels — check org-wide access in the channel handler or scope to per-resource channels.
    - **Long-lived SSE streams (`EventStream`):** HTTP middleware authorizes only when the stream opens. Always wrap open SSE loops in `TenantedSseGuard` (`SseAccess::TenantWide` / `SseAccess::Scoped(...)` / `SseAccess::Denied`) so revoking grants, narrowing sub-tenant scopes, blocking a user, or deleting a tenant immediately narrows or terminates open connections.
-4. **Module-level migrations in `laravel-rust 0.2`:**
+4. **Module-level migrations in `laravel-rust 0.3`:**
    - Always declare central migrations at module level: `laravel::db::migrations!(fn migrations = "database/migrations");`, then pass `.with_migrations(migrations())`.
 5. **Central auth / rate-limiters + tenanted cache:**
    - `.with_tenancy()` makes the `"tenanted"` cache store default (fail-closed outside a tenant). If your app has public routes, login throttling, or central auth sessions using the default cache, call `.allow_untenanted_cache()` (or `.keep_default_cache()`) on `TenancyBuilder`.
