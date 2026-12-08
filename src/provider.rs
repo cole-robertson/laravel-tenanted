@@ -90,6 +90,7 @@ pub(crate) struct TenantedRuntimeHandles {
     pub auto_landlord_cache_store: bool,
     pub middleware_target: MiddlewareTarget,
     pub has_middleware: bool,
+    pub uses_path_prefix: bool,
 }
 
 #[derive(Clone)]
@@ -164,10 +165,7 @@ impl TenantedServiceProvider {
         }
     }
 
-    pub(crate) fn from_builder(
-        config: TenantConfig,
-        env_overrides: EnvFieldOverrides,
-    ) -> Self {
+    pub(crate) fn from_builder(config: TenantConfig, env_overrides: EnvFieldOverrides) -> Self {
         Self {
             config,
             use_env_defaults: true,
@@ -561,8 +559,7 @@ pub(crate) fn harden_reverb_config(
             app.client_events = ClientEvents::None;
         }
 
-        let is_wildcard =
-            app.allowed_origins.len() == 1 && app.allowed_origins[0].trim() == "*";
+        let is_wildcard = app.allowed_origins.len() == 1 && app.allowed_origins[0].trim() == "*";
         if !allow_wildcard_origins && is_wildcard {
             if let Some(base) = base_domain {
                 let base_clean = base.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -572,8 +569,7 @@ pub(crate) fn harden_reverb_config(
                     origins.push("127.0.0.1".into());
                 }
                 if let Some(ref host) = app_host {
-                    let is_loopback =
-                        host == "localhost" || host == "127.0.0.1" || host == "::1";
+                    let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
                     if (is_dev || !is_loopback)
                         && !origins.iter().any(|o| o.eq_ignore_ascii_case(host))
                     {
@@ -667,7 +663,10 @@ pub(crate) fn configure_tenanted_cache(
             let backing_name = format!("__tenanted_backing_{name}");
             let external = is_external_cache_store(&raw_cfg);
             let backing_cfg = rewrite_failover_targets(raw_cfg, &all_wrapped_names);
-            config.cache.stores.insert(backing_name.clone(), backing_cfg);
+            config
+                .cache
+                .stores
+                .insert(backing_name.clone(), backing_cfg);
 
             let mut settings = TenantedCacheSettings::default()
                 .context_key(context_key.to_owned())
@@ -676,17 +675,21 @@ pub(crate) fn configure_tenanted_cache(
             if allow_untenanted {
                 settings = settings.allow_untenanted();
             }
-            config
-                .cache
-                .stores
-                .insert(name.clone(), StoreConfig::custom("tenanted").settings(settings).into());
+            config.cache.stores.insert(
+                name.clone(),
+                StoreConfig::custom("tenanted").settings(settings).into(),
+            );
         }
     }
 
     // Resolve the raw backing store corresponding to the original default store.
     let orig_backing_name = if orig_default != "tenanted" {
         let candidate = format!("__tenanted_backing_{orig_default}");
-        config.cache.stores.contains_key(&candidate).then_some(candidate)
+        config
+            .cache
+            .stores
+            .contains_key(&candidate)
+            .then_some(candidate)
     } else {
         None
     };
@@ -826,6 +829,9 @@ impl ServiceProvider for TenantedServiceProvider {
             auto_landlord_cache_store,
             middleware_target: resolved_target,
             has_middleware: resolved_mw.is_some(),
+            uses_path_prefix: resolved_mw
+                .as_ref()
+                .is_some_and(|mw| mw.path_prefix.is_some()),
         });
 
         config.set(ResolvedTenancyState {
@@ -928,37 +934,39 @@ impl ServiceProvider for TenantedServiceProvider {
         if self.register_cache_driver {
             let default_ctx_key = resolved.config.context_key.clone();
             let driver_epochs = Arc::clone(&cache_epochs);
-            app.cache().extend("tenanted", move |container, definition| {
-                let ctx_key = default_ctx_key.clone();
-                let epochs = Arc::clone(&driver_epochs);
-                async move {
-                    let settings = definition.settings::<TenantedCacheSettings>().ok().cloned();
-                    let backing = match settings.as_ref().and_then(|s| s.backing_store.as_deref()) {
-                        Some(backing_name) => {
-                            let cache_mgr: Arc<CacheManager> =
-                                container.resolve::<CacheManager>().await?;
-                            AnyBackingStore::Repository(RepositoryBackingStore::new(
-                                cache_mgr,
-                                backing_name,
-                            ))
-                        }
-                        None => AnyBackingStore::Memory(MemoryStore::default()),
-                    };
+            app.cache()
+                .extend("tenanted", move |container, definition| {
+                    let ctx_key = default_ctx_key.clone();
+                    let epochs = Arc::clone(&driver_epochs);
+                    async move {
+                        let settings = definition.settings::<TenantedCacheSettings>().ok().cloned();
+                        let backing =
+                            match settings.as_ref().and_then(|s| s.backing_store.as_deref()) {
+                                Some(backing_name) => {
+                                    let cache_mgr: Arc<CacheManager> =
+                                        container.resolve::<CacheManager>().await?;
+                                    AnyBackingStore::Repository(RepositoryBackingStore::new(
+                                        cache_mgr,
+                                        backing_name,
+                                    ))
+                                }
+                                None => AnyBackingStore::Memory(MemoryStore::default()),
+                            };
 
-                    let mut store = TenantedCacheStore::new(backing)
-                        .with_epochs(epochs)
-                        .context_key(ctx_key);
-                    if let Some(settings) = settings {
-                        store = store
-                            .context_key(settings.context_key)
-                            .with_external_backing(settings.is_external_backing);
-                        if settings.allow_landlord {
-                            store = store.allow_landlord();
+                        let mut store = TenantedCacheStore::new(backing)
+                            .with_epochs(epochs)
+                            .context_key(ctx_key);
+                        if let Some(settings) = settings {
+                            store = store
+                                .context_key(settings.context_key)
+                                .with_external_backing(settings.is_external_backing);
+                            if settings.allow_landlord {
+                                store = store.allow_landlord();
+                            }
                         }
+                        Ok(store)
                     }
-                    Ok(store)
-                }
-            });
+                });
         }
 
         let cfg = resolved.config;
@@ -1011,10 +1019,7 @@ impl ServiceProvider for TenantedServiceProvider {
                     "laravel-tenanted: Reverb app has `client_events = ClientEvents::Members` without `.allow_reverb_client_events(ClientEvents::Members)` — this will refuse to boot in production/staging."
                 );
             }
-            let has_wildcard = reverb_app
-                .allowed_origins
-                .iter()
-                .any(|o| o.trim() == "*");
+            let has_wildcard = reverb_app.allowed_origins.iter().any(|o| o.trim() == "*");
             if has_wildcard && !self.allow_wildcard_reverb_origins {
                 if is_prod_like {
                     return Err(TenantedError::UnsafeReverbConfig {
@@ -1057,8 +1062,7 @@ impl ServiceProvider for TenantedServiceProvider {
         if resolved_mw
             .as_ref()
             .is_some_and(|mw| mw.base_domain.is_some())
-            && (app.config().app.laravel_cloud
-                || self.trust_proxies_all.load(Ordering::Relaxed))
+            && (app.config().app.laravel_cloud || self.trust_proxies_all.load(Ordering::Relaxed))
         {
             tracing::warn!(
                 laravel_cloud = app.config().app.laravel_cloud,
@@ -1124,10 +1128,7 @@ pub(crate) fn is_production_env(env_name: &str) -> bool {
 
 pub(crate) fn infer_base_domain_from_url(raw: &str) -> Option<String> {
     let host = extract_url_host(raw)?;
-    if host.is_empty()
-        || host == "localhost"
-        || host.parse::<std::net::IpAddr>().is_ok()
-    {
+    if host.is_empty() || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
         None
     } else {
         Some(host)

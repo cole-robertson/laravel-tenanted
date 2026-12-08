@@ -166,6 +166,47 @@ laravel::Application::configure()
 
 ---
 
+## Realtime Broadcasting (Reverb & Long-Lived SSE)
+
+### 1. Tenant-Scoped Reverb Channels (`TenantedChannelsExt`)
+
+Always publish via `laravel_tenanted::broadcast::private(...)` / `presence(...)` (which prefix with `tenant.<id>.` and enforce Reverb's 164-byte wire limit) and register channel auth with `ch.tenanted_private(...)` / `ch.tenanted_presence(...)`. `TenantedBroadcastMiddleware` automatically enforces fail-closed tenant scoping on `POST /broadcasting/auth` — including for `t.path_prefix(...)` apps where `/broadcasting/auth` has no URL prefix — and rewrites presence `Member` IDs to `"{tenant}:{user_id}"`.
+
+> **Sub-tenant / resource-scoped grants:** `ch.tenanted_private("events", ...)` runs your `t.authorize_tenant(...)` gate. If your app also grants **resource-scoped** access (for example, a site-scoped or project-scoped user who may enter `acme` to view Site 1 only, not Site 2), `authorize_tenant` must admit them to `acme` — so a tenant-wide channel must **explicitly check org-wide access** inside its handler instead of returning `true`, or broadcast on per-resource channels (`sites.{site_id}`).
+
+### 2. Long-Lived SSE (`EventStream`) Live Revocation Guard (`TenantedSseGuard`)
+
+HTTP middleware runs `t.authorize_tenant(...)` only when an SSE connection opens. Wrap open `EventStream` loops in `TenantedSseGuard` so revoking a user's membership/grant, narrowing a sub-tenant scope (`SseAccess::Scoped`), blocking a user, or deleting the tenant immediately narrows or terminates the stream:
+
+```rust
+use std::collections::HashSet;
+use std::time::Duration;
+use laravel_tenanted::{SseAccess, SseGuardConfig, TenantedSseGuard};
+
+let mut guard = TenantedSseGuard::new(
+    &tenant_slug,
+    initial_access, // SseAccess::TenantWide or SseAccess::Scoped(allowed_site_ids)
+    SseGuardConfig::low_frequency(), // or SseGuardConfig::high_frequency(Duration::from_secs(5))
+    move || recheck_user_access(user_id, org_id),
+)
+.await?;
+
+// Inside your EventStream loop:
+// - Before forwarding a matching event:
+if !guard.check(false).await {
+    break; // access revoked or tenant deleted -> close SSE stream immediately
+}
+if guard.allows(|allowed: &HashSet<i64>| event_visible_to(event_site_id, allowed)) {
+    sender.send(ev).await?;
+}
+// - On heartbeat timeout:
+if !guard.check(true).await {
+    break;
+}
+```
+
+---
+
 ## Testing Multi-Tenant Applications
 
 Because `TenantedServiceProvider` binds `TenantManager` as a **per-`Application` DI singleton** (never relying on shared global state), parallel `#[tokio::test]` tests stay 100% isolated from each other.

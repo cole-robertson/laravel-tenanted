@@ -27,6 +27,24 @@
 //!      [`crate::TenantedServiceProvider`]) so `terminate_user("1")` in Tenant A can never
 //!      disconnect user `"1"` in Tenant B.
 //!
+//! # Sub-Tenant / Resource-Scoped Grants on Tenant-Wide Channels
+//!
+//! [`TenantedChannelsExt::tenanted_private`] runs your application's `t.authorize_tenant(...)`
+//! gate before entering the tenant DB. If your application also supports **resource-scoped**
+//! users (e.g. a site-scoped or project-scoped grantee who may enter `acme` to view Site 1 only,
+//! not Site 2), `authorize_tenant` must admit them to `acme` — which means a tenant-wide channel
+//! registered with `ch.tenanted_private("events", || async { true })` would also admit them.
+//! For tenant-wide channels, explicitly verify org-wide membership/role inside the handler (or
+//! broadcast on per-resource channels such as `sites.{site_id}` and check resource access there).
+//!
+//! # Long-Lived SSE (`EventStream`) Connections
+//!
+//! HTTP middleware runs `t.authorize_tenant(...)` only when an SSE request opens; once the handler
+//! returns `EventStream`, the connection can stay open for hours. Wrap open SSE loops in
+//! [`TenantedSseGuard`] so revoking a user's membership/grant, narrowing a sub-tenant scope
+//! (`SseAccess::Scoped`), blocking a user, or deleting a tenant immediately narrows or terminates
+//! the stream.
+//!
 //! # Disconnecting Tenant Connections on Revocation / Deletion
 //!
 //! Note that `laravel-rust-reverb 0.2.0` tracks `user_id` only on **presence** channel
@@ -36,7 +54,10 @@
 //! clients to a tenant-scoped presence channel (e.g. `presence-tenant.<id>.session`) and call
 //! [`terminate_tenant_user`] or [`terminate_tenant_presence_connections`].
 
+use std::future::Future;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use laravel::axum::response::IntoResponse;
@@ -48,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{TenantedError, sanitize_tenant_id};
-use crate::manager::{active_tenant_checked, resolve_manager};
+use crate::manager::{TenantManager, active_tenant_checked, resolve_manager};
 use crate::provider::TenantedRuntimeHandles;
 
 /// Reserved channel capture name used by [`TenantedChannelsExt`].
@@ -73,11 +94,7 @@ struct PendingPresenceRewrite {
 /// - allowlist: `[A-Za-z0-9_.\-=@,;:]` (when `allow_colon` is `true`, for SSE/pubsub topics) or
 ///   `[A-Za-z0-9_.\-=@,;]` (matching Pusher/Reverb `Channel` rules).
 fn validate_channel_suffix(name: &str, allow_colon: bool) -> laravel::Result<&str> {
-    if name.is_empty()
-        || name.starts_with('.')
-        || name.ends_with('.')
-        || name.contains("..")
-    {
+    if name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
         return Err(laravel::Error::msg(
             "broadcast channel/topic name must be non-empty, cannot start/end with `.`, and cannot contain `..`",
         ));
@@ -477,7 +494,9 @@ async fn reverb_terminate_raw_user(
         .timeout(*settings.timeout)
         .send()
         .await
-        .map_err(|e| laravel::Error::msg(format!("Reverb terminate_connections request failed: {e}")))?;
+        .map_err(|e| {
+            laravel::Error::msg(format!("Reverb terminate_connections request failed: {e}"))
+        })?;
     if !resp.successful() {
         return Err(laravel::Error::msg(format!(
             "Reverb terminate_connections returned HTTP {}",
@@ -635,6 +654,27 @@ fn channel_matches_active_tenant(channel_name: &str, active_tenant: &str) -> boo
     false
 }
 
+/// Extract and validate `<tenant_id>` from a tenant-prefixed Reverb wire channel name
+/// (`private-tenant.<tid>.<suffix>`, `presence-tenant.<tid>.<suffix>`,
+/// `private-cache-tenant.<tid>.<suffix>`, `presence-cache-tenant.<tid>.<suffix>`).
+/// Returns `None` for unscoped channels or malformed tenant/suffix segments.
+fn extract_tenanted_channel_tenant(channel_name: &str) -> Option<String> {
+    for prefix in [
+        "private-tenant.",
+        "presence-tenant.",
+        "private-cache-tenant.",
+        "presence-cache-tenant.",
+    ] {
+        if let Some(rest) = channel_name.strip_prefix(prefix) {
+            let (raw_tid, suffix) = rest.split_once('.')?;
+            let tid = sanitize_tenant_id(raw_tid).ok()?;
+            validate_channel_suffix(suffix, false).ok()?;
+            return Some(tid);
+        }
+    }
+    None
+}
+
 /// Extract `channel_name` from a loaded `POST /broadcasting/auth` request, rejecting ambiguous
 /// duplicate `channel_name` form fields to prevent HTTP parameter pollution.
 fn extract_requested_channel_name(request: &laravel::http::Request) -> Result<Option<String>, ()> {
@@ -673,7 +713,7 @@ fn extract_requested_channel_name(request: &laravel::http::Request) -> Result<Op
     Err(())
 }
 
-fn broadcast_runtime_policy() -> (String, bool, Vec<String>) {
+fn broadcast_runtime_policy() -> (String, bool, Vec<String>, bool) {
     if Context::current().is_some()
         && let Some(handles) = laravel::config().get::<TenantedRuntimeHandles>()
     {
@@ -681,6 +721,7 @@ fn broadcast_runtime_policy() -> (String, bool, Vec<String>) {
             handles.context_key.clone(),
             handles.allow_unscoped_broadcast_channels,
             handles.allowed_unscoped_broadcast_channels.clone(),
+            handles.uses_path_prefix,
         );
     }
     if let Some(mgr) = crate::global_manager() {
@@ -688,9 +729,10 @@ fn broadcast_runtime_policy() -> (String, bool, Vec<String>) {
             mgr.config.context_key.clone(),
             mgr.config.allow_unscoped_broadcast_channels,
             mgr.config.allowed_unscoped_broadcast_channels.clone(),
+            false,
         );
     }
-    ("tenant".into(), false, Vec::new())
+    ("tenant".into(), false, Vec::new(), false)
 }
 
 /// Middleware automatically registered by [`crate::TenantedServiceProvider`] that enforces
@@ -729,19 +771,39 @@ impl laravel::http::Middleware for TenantedBroadcastMiddleware {
                     return Err(laravel::abort(403));
                 }
 
-                let (ctx_key, allow_all_unscoped, allowlist) = broadcast_runtime_policy();
+                let (ctx_key, allow_all_unscoped, allowlist, uses_path_prefix) =
+                    broadcast_runtime_policy();
                 let is_allowlisted = allow_all_unscoped
                     || allowlist
                         .iter()
                         .any(|pat| matches_unscoped_channel_pattern(pat, &channel_name));
 
                 if !is_allowlisted {
-                    let active = active_tenant_checked(&ctx_key)
-                        .map_err(|_| laravel::abort(403))?
-                        .ok_or_else(|| laravel::abort(403))?;
-                    let tid = sanitize_tenant_id(&active).map_err(|_| laravel::abort(403))?;
-                    if !channel_matches_active_tenant(&channel_name, &tid) {
-                        return Err(laravel::abort(403));
+                    match active_tenant_checked(&ctx_key).map_err(|_| laravel::abort(403))? {
+                        Some(active) => {
+                            let tid =
+                                sanitize_tenant_id(&active).map_err(|_| laravel::abort(403))?;
+                            if !channel_matches_active_tenant(&channel_name, &tid) {
+                                return Err(laravel::abort(403));
+                            }
+                        }
+                        None if uses_path_prefix => {
+                            // Path-prefix apps (`/{prefix}/{tenant}/...`) cannot carry a path
+                            // prefix on Reverb's fixed `POST /broadcasting/auth` endpoint.
+                            // Fail closed unless the wire channel is strictly tenant-prefixed AND
+                            // the app's configured tenant authorizer admits this caller BEFORE
+                            // any channel handler or tenant DB runs.
+                            let tid = extract_tenanted_channel_tenant(&channel_name)
+                                .ok_or_else(|| laravel::abort(403))?;
+                            let manager =
+                                resolve_manager().await.map_err(|_| laravel::abort(403))?;
+                            match manager.authorize_request(&request, &tid).await {
+                                Ok(None) => {}
+                                Ok(Some(early)) => return Ok(early),
+                                Err(_) => return Err(laravel::abort(403)),
+                            }
+                        }
+                        None => return Err(laravel::abort(403)),
                     }
                 }
             }
@@ -767,7 +829,9 @@ impl laravel::http::Middleware for TenantedBroadcastMiddleware {
         let (mut parts, body) = http_resp.into_parts();
         let bytes = laravel::axum::body::to_bytes(body, 256 * 1024)
             .await
-            .map_err(|e| laravel::Error::msg(format!("failed reading broadcast auth response: {e}")))?;
+            .map_err(|e| {
+                laravel::Error::msg(format!("failed reading broadcast auth response: {e}"))
+            })?;
 
         let mut grant: Value = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
@@ -910,9 +974,11 @@ where
                 .get::<CurrentRoute>()
                 .and_then(|route| route.param(TENANT_CHANNEL_PARAM))
                 .map(str::to_owned)
-                .ok_or_else(|| laravel::Error::from(TenantedError::MissingTenant).into_response())?;
-            let tid =
-                sanitize_tenant_id(&raw_tenant).map_err(|e| laravel::Error::from(e).into_response())?;
+                .ok_or_else(|| {
+                    laravel::Error::from(TenantedError::MissingTenant).into_response()
+                })?;
+            let tid = sanitize_tenant_id(&raw_tenant)
+                .map_err(|e| laravel::Error::from(e).into_response())?;
 
             // 2. Enforce the app's configured TenantAuthorizer / authorization policy on the
             //    central connection BEFORE opening the target tenant's DB or calling the handler!
@@ -1000,7 +1066,10 @@ fn extract_broadcast_auth_fields(
         return (None, None);
     };
     if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
-        let socket = map.get("socket_id").and_then(Value::as_str).map(str::to_owned);
+        let socket = map
+            .get("socket_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let channel = map
             .get("channel_name")
             .and_then(Value::as_str)
@@ -1209,13 +1278,17 @@ pub fn non_tenanted_channel_patterns(channels: &Channels) -> Vec<String> {
             let Some(first_quote) = after_open.find('"') else {
                 break;
             };
-            let kind = after_open[..first_quote].trim().trim_end_matches(',').trim();
+            let kind = after_open[..first_quote]
+                .trim()
+                .trim_end_matches(',')
+                .trim();
             let after_first_quote = &after_open[first_quote + 1..];
             let Some(second_quote) = after_first_quote.find('"') else {
                 break;
             };
             let pattern = &after_first_quote[..second_quote];
-            if !pattern.starts_with(&required_prefix) && !pattern.starts_with(&required_cache_prefix)
+            if !pattern.starts_with(&required_prefix)
+                && !pattern.starts_with(&required_cache_prefix)
             {
                 findings.push(format!("{kind}: {pattern}"));
             }
@@ -1227,6 +1300,262 @@ pub fn non_tenanted_channel_patterns(channels: &Channels) -> Vec<String> {
     }
 
     findings
+}
+
+// ---------------------------------------------------------------------------
+// Long-lived SSE (`EventStream`) live tenant & sub-resource revocation guard
+// ---------------------------------------------------------------------------
+
+/// Live access decision for a long-lived tenant-scoped SSE (`EventStream`) connection.
+///
+/// Returned by the caller's re-authorization closure passed to [`TenantedSseGuard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseAccess<S = ()> {
+    /// Access was revoked, the user was blocked/deleted, or the tenant is no longer accessible.
+    /// [`TenantedSseGuard::check`] returns `false` and the stream must terminate immediately.
+    Denied,
+    /// Full tenant-wide access — every event published on this tenant's topic is visible.
+    TenantWide,
+    /// Restricted sub-tenant scope (for example `HashSet<i64>` of allowed site or project IDs).
+    /// Events are forwarded ONLY when [`TenantedSseGuard::allows`] returns `true` for the scope.
+    Scoped(S),
+}
+
+/// Configuration for [`TenantedSseGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseGuardConfig {
+    /// Minimum interval between re-authorization checks on high-frequency streams (default: `5s`).
+    pub recheck_interval: Duration,
+    /// When `true`, run the re-authorization check on every single matching event regardless of
+    /// `recheck_interval` (recommended for low-frequency channels like org events/notifications).
+    pub recheck_every_event: bool,
+    /// Also verify that the tenant still exists in [`TenantManager`] on each re-check so deleting
+    /// a tenant terminates open SSE connections even if the caller's closure only checks user grants
+    /// (default: `true`).
+    pub verify_tenant_exists: bool,
+}
+
+impl Default for SseGuardConfig {
+    fn default() -> Self {
+        Self {
+            recheck_interval: Duration::from_secs(5),
+            recheck_every_event: false,
+            verify_tenant_exists: true,
+        }
+    }
+}
+
+impl SseGuardConfig {
+    /// Preset for low-frequency SSE streams (e.g. org events or notifications): re-checks access
+    /// on every forwarded event as well as every heartbeat tick.
+    pub fn low_frequency() -> Self {
+        Self {
+            recheck_every_event: true,
+            ..Self::default()
+        }
+    }
+
+    /// Preset for high-frequency SSE streams (e.g. live telemetry/previews): re-checks access
+    /// at most once per `interval` during event bursts and always on forced heartbeat checks.
+    pub fn high_frequency(interval: Duration) -> Self {
+        Self {
+            recheck_interval: interval,
+            recheck_every_event: false,
+            verify_tenant_exists: true,
+        }
+    }
+
+    /// Disable the automatic `TenantManager::exists_async` check (for example in unit tests or
+    /// single-tenant edge appliances that do not maintain a dynamic tenant directory).
+    pub fn without_tenant_existence_check(mut self) -> Self {
+        self.verify_tenant_exists = false;
+        self
+    }
+}
+
+/// Fail-closed live authorization & sub-resource scoping guard for long-lived tenant SSE streams.
+///
+/// HTTP middleware (`ResolveTenantMiddleware`) runs `t.authorize_tenant(...)` only when an SSE
+/// connection is opened. Wrap your `EventStream` loop in `TenantedSseGuard` so revoking a user's
+/// org/site/workspace grant, narrowing a sub-tenant scope, blocking/deleting a user, or deleting
+/// the tenant immediately narrows or terminates active SSE connections.
+///
+/// Captures the active [`TenantManager`] at construction time (inside the HTTP request handler),
+/// so tenant existence checks keep working even after the stream moves onto a background task.
+pub struct TenantedSseGuard<S, F, Fut>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = laravel::Result<SseAccess<S>>>,
+{
+    tenant: String,
+    manager: Option<Arc<TenantManager>>,
+    config: SseGuardConfig,
+    current: SseAccess<S>,
+    last_checked: Instant,
+    revoked: bool,
+    recheck: F,
+}
+
+impl<S, F, Fut> TenantedSseGuard<S, F, Fut>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = laravel::Result<SseAccess<S>>>,
+{
+    /// Construct a new SSE guard for an explicit `tenant` slug (validated via [`sanitize_tenant_id`]).
+    ///
+    /// Call this inside the HTTP handler (before moving into `EventStream::channel`) so the
+    /// current application's [`TenantManager`] is captured for background tenant-existence checks.
+    ///
+    /// When `config.verify_tenant_exists` is `true` (the default):
+    /// - Fails closed with an error if no [`TenantManager`] is available.
+    /// - Immediately checks `exists_async(&tenant)` at construction time so a race with tenant
+    ///   deletion never forwards events during the initial `recheck_interval` window (marking the
+    ///   guard revoked with [`SseAccess::Denied`] if the tenant is already absent).
+    pub async fn new(
+        tenant: &str,
+        initial: SseAccess<S>,
+        config: SseGuardConfig,
+        recheck: F,
+    ) -> laravel::Result<Self> {
+        let manager = if config.verify_tenant_exists {
+            Some(resolve_manager().await?)
+        } else {
+            resolve_manager().await.ok()
+        };
+        Self::build_with_optional_manager(tenant, manager, initial, config, recheck).await
+    }
+
+    /// Construct a new SSE guard bound to an explicit [`TenantManager`] (useful outside an
+    /// `Application` context or in unit tests).
+    pub async fn new_with_manager(
+        manager: Arc<TenantManager>,
+        tenant: &str,
+        initial: SseAccess<S>,
+        config: SseGuardConfig,
+        recheck: F,
+    ) -> laravel::Result<Self> {
+        Self::build_with_optional_manager(tenant, Some(manager), initial, config, recheck).await
+    }
+
+    async fn build_with_optional_manager(
+        tenant: &str,
+        manager: Option<Arc<TenantManager>>,
+        mut initial: SseAccess<S>,
+        config: SseGuardConfig,
+        recheck: F,
+    ) -> laravel::Result<Self> {
+        let tid = sanitize_tenant_id(tenant)?;
+        let mut revoked = matches!(initial, SseAccess::Denied);
+        if !revoked && config.verify_tenant_exists {
+            let Some(ref mgr) = manager else {
+                return Err(TenantedError::NotConfigured.into());
+            };
+            if !mgr.exists_async(&tid).await? {
+                revoked = true;
+                initial = SseAccess::Denied;
+            }
+        }
+        Ok(Self {
+            tenant: tid,
+            manager,
+            config,
+            current: initial,
+            last_checked: Instant::now(),
+            revoked,
+            recheck,
+        })
+    }
+
+    /// Construct a new SSE guard bound to the currently active tenant scope, failing closed with
+    /// [`TenantedError::NoTenant`] if called outside a tenant scope.
+    pub async fn for_current_tenant(
+        initial: SseAccess<S>,
+        config: SseGuardConfig,
+        recheck: F,
+    ) -> laravel::Result<Self> {
+        let tid = crate::require()?;
+        Self::new(&tid, initial, config, recheck).await
+    }
+
+    /// Re-verify access if `force` is `true` (e.g. on heartbeat ticks), if
+    /// `config.recheck_every_event` is `true`, or if `config.recheck_interval` has elapsed.
+    ///
+    /// Returns `true` if the stream remains authorized and `false` if the stream MUST terminate.
+    /// Fails closed on `SseAccess::Denied`, deleted tenants, missing [`TenantManager`] when
+    /// `verify_tenant_exists` is enabled, or any re-check error.
+    pub async fn check(&mut self, force: bool) -> bool {
+        if self.revoked {
+            return false;
+        }
+        if !force
+            && !self.config.recheck_every_event
+            && self.last_checked.elapsed() < self.config.recheck_interval
+        {
+            return true;
+        }
+
+        if self.config.verify_tenant_exists {
+            let Some(ref mgr) = self.manager else {
+                self.revoked = true;
+                self.current = SseAccess::Denied;
+                return false;
+            };
+            match mgr.exists_async(&self.tenant).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    self.revoked = true;
+                    self.current = SseAccess::Denied;
+                    return false;
+                }
+            }
+        }
+
+        match (self.recheck)().await {
+            Ok(SseAccess::Denied) | Err(_) => {
+                self.revoked = true;
+                self.current = SseAccess::Denied;
+                false
+            }
+            Ok(next) => {
+                self.current = next;
+                self.last_checked = Instant::now();
+                true
+            }
+        }
+    }
+
+    /// Evaluate whether an outgoing SSE event is visible under the current access decision:
+    /// - `SseAccess::Denied` (or revoked) → `false`
+    /// - `SseAccess::TenantWide` → `true`
+    /// - `SseAccess::Scoped(scope)` → `predicate(scope)`
+    pub fn allows<P>(&self, predicate: P) -> bool
+    where
+        P: FnOnce(&S) -> bool,
+    {
+        if self.revoked {
+            return false;
+        }
+        match &self.current {
+            SseAccess::Denied => false,
+            SseAccess::TenantWide => true,
+            SseAccess::Scoped(scope) => predicate(scope),
+        }
+    }
+
+    /// The sanitized tenant slug this guard is bound to.
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    /// Current live [`SseAccess`] state.
+    pub fn current(&self) -> &SseAccess<S> {
+        &self.current
+    }
+
+    /// Returns `true` once access has been revoked or failed closed.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,7 +1692,10 @@ mod tests {
         // 164 bytes exact for private channel: "private-" (8) + "tenant.acme." (12) + 144 = 164
         let ok_suffix = "a".repeat(144);
         assert_eq!(
-            private_for("acme", &ok_suffix).unwrap().into_wire_name().len(),
+            private_for("acme", &ok_suffix)
+                .unwrap()
+                .into_wire_name()
+                .len(),
             164
         );
         // 165 bytes -> rejected

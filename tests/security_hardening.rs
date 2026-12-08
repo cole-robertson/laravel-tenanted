@@ -69,7 +69,10 @@ impl DeletedTenantJob {
 }
 
 fn central_db_url(temp: &TempTenants) -> String {
-    format!("sqlite://{}?mode=rwc", temp.root().join("central.sqlite3").display())
+    format!(
+        "sqlite://{}?mode=rwc",
+        temp.root().join("central.sqlite3").display()
+    )
 }
 
 // ============================================================================
@@ -104,10 +107,16 @@ async fn reverb_config_auto_hardens_and_refuses_unsafe_production_boot() {
     assert_eq!(reverb_app.client_events, ClientEvents::None);
     assert_eq!(
         reverb_app.allowed_origins,
-        vec!["saas.example.com".to_string(), "*.saas.example.com".to_string()]
+        vec![
+            "saas.example.com".to_string(),
+            "*.saas.example.com".to_string()
+        ]
     );
     assert!(
-        !reverb_app.allowed_origins.iter().any(|o| o == "localhost" || o == "127.0.0.1"),
+        !reverb_app
+            .allowed_origins
+            .iter()
+            .any(|o| o == "localhost" || o == "127.0.0.1"),
         "production must never allow localhost/127.0.0.1 Reverb origins"
     );
 
@@ -203,8 +212,14 @@ async fn reverb_config_auto_hardens_and_refuses_unsafe_production_boot() {
         })
         .create();
     opt_app.boot().await.expect("explicit opt-in boots");
-    assert_eq!(opt_app.config().reverb.apps[0].client_events, ClientEvents::Members);
-    assert_eq!(opt_app.config().reverb.apps[0].allowed_origins, vec!["*".to_string()]);
+    assert_eq!(
+        opt_app.config().reverb.apps[0].client_events,
+        ClientEvents::Members
+    );
+    assert_eq!(
+        opt_app.config().reverb.apps[0].allowed_origins,
+        vec!["*".to_string()]
+    );
 }
 
 #[tokio::test]
@@ -294,14 +309,20 @@ async fn broadcast_presence_prefixes_member_id_private_cache_and_public_channel_
             let err = laravel_tenanted::broadcast::public("announcements").unwrap_err();
             assert!(
                 err.downcast_ref::<TenantedError>()
-                    .is_some_and(|e| matches!(e, TenantedError::PublicBroadcastChannelDisallowed { .. }))
+                    .is_some_and(|e| matches!(
+                        e,
+                        TenantedError::PublicBroadcastChannelDisallowed { .. }
+                    ))
             );
             let raw_public = laravel::broadcast::Channel::public("raw")?;
             let guarded = laravel_tenanted::broadcast::guard_channel(&raw_public);
             assert!(guarded.is_err());
 
             let pc = laravel_tenanted::broadcast::private_cache("dashboard.main")?;
-            assert_eq!(pc.into_wire_name(), "private-cache-tenant.acme.dashboard.main");
+            assert_eq!(
+                pc.into_wire_name(),
+                "private-cache-tenant.acme.dashboard.main"
+            );
             let prc = laravel_tenanted::broadcast::presence_cache("room.1")?;
             assert_eq!(prc.into_wire_name(), "presence-cache-tenant.acme.room.1");
             Ok(())
@@ -450,7 +471,8 @@ async fn session_resolver_protects_api_and_switch_tenant_regenerates_session() {
                 });
                 r.post(
                     "/switch/{org}",
-                    |laravel::routing::Params(org): laravel::routing::Params<String>, req: Request| async move {
+                    |laravel::routing::Params(org): laravel::routing::Params<String>,
+                     req: Request| async move {
                         let old_sid = req.session()?.id();
                         switch_tenant_session(&req, &org).await?;
                         let new_sid = req.session()?.id();
@@ -516,8 +538,14 @@ async fn session_resolver_protects_api_and_switch_tenant_regenerates_session() {
 async fn env_resolved_from_laravel_env_in_config_and_fail_closed_defaults() {
     // 1. `TenantConfig::new` defaults are strictly fail-closed (`require_tenant = true`, `auto_create = false`).
     let cfg = TenantConfig::new("sqlite:///tmp/{tenant}.sqlite3");
-    assert!(cfg.require_tenant, "TenantConfig::new must default to require_tenant = true");
-    assert!(!cfg.auto_create, "TenantConfig::new must default to auto_create = false");
+    assert!(
+        cfg.require_tenant,
+        "TenantConfig::new must default to require_tenant = true"
+    );
+    assert!(
+        !cfg.auto_create,
+        "TenantConfig::new must default to auto_create = false"
+    );
 
     // 2. `.with_tenancy()` reads `TENANT_BASE_DOMAIN`, `TENANT_AUTO_CREATE`, `TENANT_DATABASE_URL`,
     //    and `APP_ENV` from `laravel::config::Env` (NOT stale early `std::env::var`).
@@ -601,13 +629,18 @@ async fn external_database_cache_persists_epochs_across_restarts_and_pins_centra
 
     // 1. Verify central DB connection was automatically pinned on queue, session, and cache!
     assert_eq!(app1.config().session.connection.as_deref(), Some("central"));
-    if let Some(QueueConnectionConfig::Database(db_q)) = app1.config().queue.connections.get("database") {
+    if let Some(QueueConnectionConfig::Database(db_q)) =
+        app1.config().queue.connections.get("database")
+    {
         assert_eq!(db_q.connection.as_deref(), Some("central"));
     } else {
         panic!("expected database queue connection");
     }
-    if let Some(StoreConfig::Database(db_c)) =
-        app1.config().cache.stores.get("__tenanted_backing_db_cache")
+    if let Some(StoreConfig::Database(db_c)) = app1
+        .config()
+        .cache
+        .stores
+        .get("__tenanted_backing_db_cache")
     {
         assert_eq!(db_c.connection.as_deref(), Some("central"));
         assert_eq!(db_c.lock_connection.as_deref(), Some("central"));
@@ -637,7 +670,11 @@ async fn external_database_cache_persists_epochs_across_restarts_and_pins_centra
 
         // 2. Non-tenanted `central` store & real `laravel::rate_limit` work outside tenant scope,
         //    while regular app keys (and spoofed `rate_limit:app_secret`) still fail closed with NoTenant!
-        assert!(laravel::cache::put("app_secret", "nope", 60.seconds()).await.is_err());
+        assert!(
+            laravel::cache::put("app_secret", "nope", 60.seconds())
+                .await
+                .is_err()
+        );
         assert!(
             laravel::cache::put("rate_limit:login:1.2.3.4", "1", 60.seconds())
                 .await
@@ -651,9 +688,13 @@ async fn external_database_cache_persists_epochs_across_restarts_and_pins_centra
         .await?
         .expect("real rate_limit works outside tenant scope");
         assert_eq!(quota.remaining(), 4);
-        laravel::cache::store("central")?.put("global_flag", "on", 60.seconds()).await?;
+        laravel::cache::store("central")?
+            .put("global_flag", "on", 60.seconds())
+            .await?;
         assert_eq!(
-            laravel::cache::store("central")?.get::<String>("global_flag").await?,
+            laravel::cache::store("central")?
+                .get::<String>("global_flag")
+                .await?,
             Some("on".to_string())
         );
 
@@ -898,7 +939,9 @@ async fn storage_blocks_intra_disk_symlinks_public_disk_and_supports_temp_urls()
                 );
                 cfg.filesystems.add_disk(
                     "public",
-                    LocalDisk::new(public_root.clone()).mount("/storage").public(),
+                    LocalDisk::new(public_root.clone())
+                        .mount("/storage")
+                        .public(),
                 );
             }
         })
@@ -926,15 +969,23 @@ async fn storage_blocks_intra_disk_symlinks_public_disk_and_supports_temp_urls()
             assert!(
                 pub_err
                     .downcast_ref::<TenantedError>()
-                    .is_some_and(|e| matches!(e, TenantedError::PublicStorageDiskDisallowed { .. }))
+                    .is_some_and(|e| matches!(
+                        e,
+                        TenantedError::PublicStorageDiskDisallowed { .. }
+                    ))
             );
 
             let disk = laravel_tenanted::storage()?;
             disk.put("hello.txt", "ACME-HELLO").await?;
 
             // 2. Signed temporary download & upload URLs are tenant-scoped!
-            let dl_url = disk.temporary_url("hello.txt", laravel::now().plus(5.minutes())).await?;
-            assert!(dl_url.contains("custom_tenants/acme/hello.txt"), "got {dl_url}");
+            let dl_url = disk
+                .temporary_url("hello.txt", laravel::now().plus(5.minutes()))
+                .await?;
+            assert!(
+                dl_url.contains("custom_tenants/acme/hello.txt"),
+                "got {dl_url}"
+            );
             let up_req = disk
                 .temporary_upload_url("uploads/new.bin", laravel::now().plus(5.minutes()))
                 .await?;
@@ -953,9 +1004,18 @@ async fn storage_blocks_intra_disk_symlinks_public_disk_and_supports_temp_urls()
                     private_root.join("custom_tenants/globex/dangling_target.txt"),
                     acme_dir.join("dangling.txt"),
                 )?;
-                assert!(disk.get("escape.txt").await.is_err(), "symlink read escape must fail");
-                assert!(disk.put("escape.txt", "overwrite").await.is_err(), "symlink write escape must fail");
-                assert!(disk.put("dangling.txt", "pwn").await.is_err(), "dangling symlink write must fail");
+                assert!(
+                    disk.get("escape.txt").await.is_err(),
+                    "symlink read escape must fail"
+                );
+                assert!(
+                    disk.put("escape.txt", "overwrite").await.is_err(),
+                    "symlink write escape must fail"
+                );
+                assert!(
+                    disk.put("dangling.txt", "pwn").await.is_err(),
+                    "dangling symlink write must fail"
+                );
             }
             Ok(())
         })
@@ -1012,9 +1072,10 @@ async fn reserved_tenant_ids_index_sql_validation_and_connection_collision_guard
     let app = laravel::Application::configure()
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_config(move |cfg, _| {
-            cfg.database
-                .connections
-                .insert("tenant_billing".into(), ConnectionConfig::new(static_url.clone()));
+            cfg.database.connections.insert(
+                "tenant_billing".into(),
+                ConnectionConfig::new(static_url.clone()),
+            );
         })
         .with_tenancy_using(move |t| {
             t.database(tpl).auto_create(true).without_http_middleware();
@@ -1025,7 +1086,8 @@ async fn reserved_tenant_ids_index_sql_validation_and_connection_collision_guard
         let mgr = laravel_tenanted::manager().await?;
         let err = mgr.connection("billing").await.unwrap_err();
         assert!(
-            err.to_string().contains("collides with an existing non-tenant database connection"),
+            err.to_string()
+                .contains("collides with an existing non-tenant database connection"),
             "unexpected error: {err}"
         );
         Ok(())
@@ -1091,7 +1153,10 @@ async fn isolation_audit_catches_reverb_untenanted_channels_and_ungrouped_routes
             .iter()
             .any(|f| f.contains("ClientEvents::All"))
     );
-    assert_eq!(report.channel_findings, vec!["Private: orders.{id}".to_string()]);
+    assert_eq!(
+        report.channel_findings,
+        vec!["Private: orders.{id}".to_string()]
+    );
     assert!(
         report
             .ungrouped_routes
@@ -1233,14 +1298,20 @@ async fn durable_cache_epochs_survive_redis_lru_eviction_and_fix_repo_lock_epoch
             .select_one_as::<(i64, i64)>()
             .await?
             .expect("_tenanted_cache_epochs row must exist for acme");
-        assert!(durable_row.0 >= 1, "expected durable key_epoch >= 1, got {}", durable_row.0);
-        assert!(durable_row.1 >= 1, "expected durable lock_epoch >= 1, got {}", durable_row.1);
+        assert!(
+            durable_row.0 >= 1,
+            "expected durable key_epoch >= 1, got {}",
+            durable_row.0
+        );
+        assert!(
+            durable_row.1 >= 1,
+            "expected durable lock_epoch >= 1, got {}",
+            durable_row.1
+        );
 
         // Verify repo-wrapped store ALSO bumped lock_epoch (fixing asymmetry in `evict_all`).
         let central_repo = laravel::cache::store("central")?;
-        let repo_lock_epoch = central_repo
-            .get::<u64>("__tenanted_epoch:l:acme")
-            .await?;
+        let repo_lock_epoch = central_repo.get::<u64>("__tenanted_epoch:l:acme").await?;
         assert!(
             repo_lock_epoch.unwrap_or(0) >= 1,
             "expected repo lock epoch >= 1 after evict_all, got {repo_lock_epoch:?}"
@@ -1259,7 +1330,9 @@ async fn durable_cache_epochs_survive_redis_lru_eviction_and_fix_repo_lock_epoch
             .put(&stale_key, "stale-v0-secret", 300.seconds())
             .await?;
         assert_eq!(
-            backing_repo.get::<String>("__tenanted_epoch:k:acme").await?,
+            backing_repo
+                .get::<String>("__tenanted_epoch:k:acme")
+                .await?,
             None,
             "simulated LRU eviction must wipe backing epoch key"
         );
@@ -1478,7 +1551,9 @@ async fn all_preexisting_named_cache_stores_are_wrapped_and_isolated() {
     let app = laravel::Application::configure()
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_config(|cfg, _| {
-            cfg.cache.stores.insert("secondary".into(), StoreConfig::Memory);
+            cfg.cache
+                .stores
+                .insert("secondary".into(), StoreConfig::Memory);
         })
         .with_tenancy_using(move |t| {
             t.database(tpl).auto_create(true).without_http_middleware();
@@ -1513,7 +1588,9 @@ async fn all_preexisting_named_cache_stores_are_wrapped_and_isolated() {
                 "named store `memory` must isolate tenant keys"
             );
             assert_eq!(
-                laravel::cache::store("secondary")?.get::<String>("sec").await?,
+                laravel::cache::store("secondary")?
+                    .get::<String>("sec")
+                    .await?,
                 None,
                 "named store `secondary` must isolate tenant keys"
             );
@@ -1550,7 +1627,9 @@ async fn all_preexisting_named_cache_stores_are_wrapped_and_isolated() {
                 None
             );
             assert_eq!(
-                laravel::cache::store("secondary")?.get::<String>("sec").await?,
+                laravel::cache::store("secondary")?
+                    .get::<String>("sec")
+                    .await?,
                 None
             );
             Ok(())
@@ -1593,10 +1672,9 @@ async fn direct_provider_boot_refuses_reverb_client_events_members_unless_opted_
             })
             .create();
 
-        let err = app
-            .boot()
-            .await
-            .expect_err("direct provider must refuse ClientEvents::Members in prod/staging without opt-in");
+        let err = app.boot().await.expect_err(
+            "direct provider must refuse ClientEvents::Members in prod/staging without opt-in",
+        );
         assert!(
             format!("{err:#}").contains("ClientEvents::Members"),
             "expected UnsafeReverbConfig mentioning ClientEvents::Members for {env_name}, got: {err:#}"
@@ -1701,8 +1779,18 @@ async fn framework_internal_cache_keys_are_strictly_narrowed_and_trust_proxies_w
         laravel::cache::put(&sched_minute, "1", 60.seconds()).await?;
 
         // 3. Valid queue debounce keys (`laravel:debounce:{job}:{id}`) succeed.
-        laravel::cache::put("laravel:debounce:app::jobs::SyncOrder:42", "id1", 60.seconds()).await?;
-        laravel::cache::put("laravel:debounce-wait:app::jobs::SyncOrder:42", "123", 60.seconds()).await?;
+        laravel::cache::put(
+            "laravel:debounce:app::jobs::SyncOrder:42",
+            "id1",
+            60.seconds(),
+        )
+        .await?;
+        laravel::cache::put(
+            "laravel:debounce-wait:app::jobs::SyncOrder:42",
+            "123",
+            60.seconds(),
+        )
+        .await?;
 
         // 4. Spoofed / loose keys MUST fail closed with `NoTenant` outside tenant scope!
         for spoofed in [
@@ -1743,4 +1831,266 @@ fn missing_tenant_authorizer_error_message_recommends_trust_signed_session() {
         !msg.contains("use `.session(...)`"),
         "stale misleading `.session(...)` hint must be removed, got: {msg}"
     );
+}
+
+#[tokio::test]
+async fn path_prefix_broadcasting_auth_authorizes_tenanted_channels_and_blocks_unscoped_or_cross_tenant()
+ {
+    let temp = TempTenants::new();
+    let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_config(|cfg, _| {
+            cfg.app.key = Some(APP_KEY.into());
+            cfg.broadcasting
+                .add_connection("reverb", Reverb::new("app-1", "test-key", "test-secret"));
+            cfg.broadcasting.default = "reverb".into();
+        })
+        .with_tenancy_using(|t| {
+            t.database(temp.config().url_template)
+                .auto_create(true)
+                .path_prefix("/orgs")
+                .on_web_middleware()
+                .authorize_tenant(async |req: &Request, tenant: &str| {
+                    Ok(req.header("x-user") == Some("alice") && tenant == "acme")
+                })
+                .create_table("items", |table| {
+                    table.id();
+                });
+        })
+        .with_routing(|routing, _| {
+            routing.channels(|ch| {
+                ch.tenanted_private("orders.{id}", || async { true });
+                ch.tenanted_presence("room.{id}", || async {
+                    let member = Member::new("42", serde_json::json!({"name": "Alice"}))?;
+                    Ok(Some(member))
+                });
+                ch.private("orders.{id}", || async { true });
+            });
+        })
+        .create();
+
+    // 1. Authorized user on path_prefix app succeeds on `POST /broadcasting/auth` for their own tenant
+    //    even though `/broadcasting/auth` has no `/orgs/{tenant}` prefix!
+    app.post("/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-tenant.acme.orders.1",
+        }))
+        .await
+        .assert_ok();
+
+    // 2. Presence auth on path_prefix app succeeds AND rewrites `user_id` -> `"acme:42"`.
+    let res = app
+        .post("/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "presence-tenant.acme.room.7",
+        }))
+        .await;
+    res.assert_ok();
+    let body: serde_json::Value = res.json();
+    let channel_data: serde_json::Value =
+        serde_json::from_str(body["channel_data"].as_str().unwrap()).unwrap();
+    assert_eq!(channel_data["user_id"], "acme:42");
+
+    // 3. Cross-tenant channel `private-tenant.globex.orders.1` is rejected with 403!
+    app.post("/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-tenant.globex.orders.1",
+        }))
+        .await
+        .assert_status(403);
+
+    // 4. Unscoped `private-orders.1` is STILL rejected with 403 even on path_prefix apps!
+    app.post("/broadcasting/auth")
+        .header("x-user", "alice")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-orders.1",
+        }))
+        .await
+        .assert_status(403);
+
+    // 5. Unauthenticated caller on `private-tenant.acme.orders.1` is rejected with 403!
+    app.post("/broadcasting/auth")
+        .header("accept", "application/json")
+        .json(serde_json::json!({
+            "socket_id": "100.200",
+            "channel_name": "private-tenant.acme.orders.1",
+        }))
+        .await
+        .assert_status(403);
+}
+
+#[tokio::test]
+async fn tenanted_sse_guard_enforces_live_revocation_scope_narrowing_and_tenant_deletion() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use laravel_tenanted::{SseAccess, SseGuardConfig, TenantedSseGuard};
+
+    let temp = TempTenants::new();
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_tenancy_using(|t| {
+            t.database(temp.config().url_template)
+                .header("x-tenant-id")
+                .allow_public_tenants()
+                .create_table("items", |table| {
+                    table.id();
+                });
+        })
+        .create();
+    app.boot().await.unwrap();
+
+    app.scope(async || -> laravel::Result<()> {
+        laravel_tenanted::create("acme").await?;
+
+        let state: Arc<Mutex<Result<SseAccess<HashSet<i64>>, String>>> =
+            Arc::new(Mutex::new(Ok(SseAccess::Scoped(HashSet::from([
+                1_i64, 2_i64,
+            ])))));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Low-frequency guard checks on every event & enforces dynamic scope narrowing + revocation.
+        let s1 = Arc::clone(&state);
+        let c1 = Arc::clone(&calls);
+        let mut guard = TenantedSseGuard::new(
+            "acme",
+            SseAccess::Scoped(HashSet::from([1_i64, 2_i64])),
+            SseGuardConfig::low_frequency(),
+            move || {
+                let s = Arc::clone(&s1);
+                let c = Arc::clone(&c1);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    match &*s.lock().unwrap() {
+                        Ok(acc) => Ok(acc.clone()),
+                        Err(msg) => Err(laravel::Error::msg(msg.clone())),
+                    }
+                }
+            },
+        )
+        .await?;
+
+        assert!(guard.check(false).await);
+        assert!(guard.allows(|set| set.contains(&1)));
+        assert!(guard.allows(|set| set.contains(&2)));
+        assert!(!guard.allows(|set| set.contains(&3)));
+
+        // Narrow grant to site 1 only -> site 2 immediately denied on next check!
+        *state.lock().unwrap() = Ok(SseAccess::Scoped(HashSet::from([1_i64])));
+        assert!(guard.check(false).await);
+        assert!(guard.allows(|set| set.contains(&1)));
+        assert!(!guard.allows(|set| set.contains(&2)));
+
+        // Revoke access -> check returns false and guard stays permanently revoked.
+        *state.lock().unwrap() = Ok(SseAccess::Denied);
+        assert!(!guard.check(false).await);
+        assert!(guard.is_revoked());
+        assert!(!guard.allows(|_| true));
+
+        // 2. High-frequency guard throttles non-forced checks, re-checks on force=true,
+        //    and fails closed when the recheck closure errors.
+        let err_state: Arc<Mutex<Result<SseAccess<()>, String>>> =
+            Arc::new(Mutex::new(Ok(SseAccess::TenantWide)));
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let es = Arc::clone(&err_state);
+        let ec = Arc::clone(&err_calls);
+        let mut hi_guard = TenantedSseGuard::new(
+            "acme",
+            SseAccess::TenantWide,
+            SseGuardConfig::high_frequency(Duration::from_secs(60)),
+            move || {
+                let s = Arc::clone(&es);
+                let c = Arc::clone(&ec);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    match &*s.lock().unwrap() {
+                        Ok(acc) => Ok(acc.clone()),
+                        Err(msg) => Err(laravel::Error::msg(msg.clone())),
+                    }
+                }
+            },
+        )
+        .await?;
+
+        // Within 60s window, non-forced check skips DB call.
+        assert!(hi_guard.check(false).await);
+        assert_eq!(err_calls.load(Ordering::SeqCst), 0);
+
+        // Forced heartbeat check invokes closure; error fails closed immediately!
+        *err_state.lock().unwrap() = Err("central db unavailable".to_string());
+        assert!(!hi_guard.check(true).await);
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+        assert!(hi_guard.is_revoked());
+
+        // 3. Deleting the tenant immediately terminates an open guard even when the closure returns TenantWide!
+        let mut del_guard = TenantedSseGuard::new(
+            "acme",
+            SseAccess::<()>::TenantWide,
+            SseGuardConfig::low_frequency(),
+            || async { Ok(SseAccess::TenantWide) },
+        )
+        .await?;
+        assert!(del_guard.check(true).await);
+
+        laravel_tenanted::delete("acme").await?;
+        assert!(
+            !del_guard.check(true).await,
+            "deleting tenant must immediately terminate open SSE guard"
+        );
+        assert!(del_guard.is_revoked());
+
+        // 4. Constructing a new guard for an already-deleted tenant immediately starts revoked
+        //    even with a 60s high-frequency interval — never forwarding events before first check!
+        let mut stale_guard = TenantedSseGuard::new(
+            "acme",
+            SseAccess::<()>::TenantWide,
+            SseGuardConfig::high_frequency(Duration::from_secs(60)),
+            || async { Ok(SseAccess::TenantWide) },
+        )
+        .await?;
+        assert!(stale_guard.is_revoked());
+        assert!(!stale_guard.allows(|_| true));
+        assert!(!stale_guard.check(false).await);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    // 5. Outside an Application context with verify_tenant_exists enabled, construction fails closed
+    //    unless explicitly opted out with `.without_tenant_existence_check()`.
+    let no_ctx = TenantedSseGuard::new(
+        "acme",
+        SseAccess::<()>::TenantWide,
+        SseGuardConfig::default(),
+        || async { Ok(SseAccess::TenantWide) },
+    )
+    .await;
+    assert!(
+        no_ctx.is_err(),
+        "verify_tenant_exists=true must fail closed when TenantManager is unavailable"
+    );
+
+    let mut opt_out = TenantedSseGuard::new(
+        "acme",
+        SseAccess::<()>::TenantWide,
+        SseGuardConfig::low_frequency().without_tenant_existence_check(),
+        || async { Ok(SseAccess::TenantWide) },
+    )
+    .await
+    .expect("explicit opt-out works without TenantManager");
+    assert!(opt_out.check(true).await);
 }

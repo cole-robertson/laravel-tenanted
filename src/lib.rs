@@ -68,7 +68,9 @@ use std::sync::Arc;
 use laravel::context::Context;
 use laravel::db::{AnyConnection, Builder};
 
-pub use broadcast::{TenantedBroadcastMiddleware, TenantedChannelsExt};
+pub use broadcast::{
+    SseAccess, SseGuardConfig, TenantedBroadcastMiddleware, TenantedChannelsExt, TenantedSseGuard,
+};
 pub use builder::{TenancyBuilder, WithTenancy};
 pub use cache::{TenantedCache, TenantedCacheSettings, TenantedCacheStore};
 pub use commands::{
@@ -79,9 +81,7 @@ pub use config::{
     IntoTenantMigration, MigrationFn, MigrationFuture, TenantConfig, TenantDeleteFn,
     TenantExistsFn, TenantListerFn, TenantMigration, TenantPoolStats,
 };
-pub use error::{
-    NO_TENANT_CONNECTION, RESERVED_TENANT_IDS, TenantedError, sanitize_tenant_id,
-};
+pub use error::{NO_TENANT_CONNECTION, RESERVED_TENANT_IDS, TenantedError, sanitize_tenant_id};
 pub use events::{
     TenantCreated, TenantDeleted, TenantEntered, TenantEvicted, TenantExited, TenantMigrated,
 };
@@ -330,8 +330,8 @@ where
 /// [`TenantedError::NoTenant`] / [`TenantedError::TenantContextMismatch`]).
 pub async fn connection() -> laravel::Result<AnyConnection> {
     let mgr = manager::resolve_manager().await?;
-    let tid = manager::active_tenant_checked(&mgr.config.context_key)?
-        .ok_or(TenantedError::NoTenant)?;
+    let tid =
+        manager::active_tenant_checked(&mgr.config.context_key)?.ok_or(TenantedError::NoTenant)?;
     mgr.connection(&tid).await
 }
 
