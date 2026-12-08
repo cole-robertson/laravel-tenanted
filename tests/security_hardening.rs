@@ -2052,8 +2052,45 @@ async fn tenanted_sse_guard_enforces_live_revocation_scope_narrowing_and_tenant_
         );
         assert!(del_guard.is_revoked());
 
+        // 4. Constructing a new guard for an already-deleted tenant immediately starts revoked
+        //    even with a 60s high-frequency interval — never forwarding events before first check!
+        let mut stale_guard = TenantedSseGuard::new(
+            "acme",
+            SseAccess::<()>::TenantWide,
+            SseGuardConfig::high_frequency(Duration::from_secs(60)),
+            || async { Ok(SseAccess::TenantWide) },
+        )
+        .await?;
+        assert!(stale_guard.is_revoked());
+        assert!(!stale_guard.allows(|_| true));
+        assert!(!stale_guard.check(false).await);
+
         Ok::<_, laravel::Error>(())
     })
     .await
     .unwrap();
+
+    // 5. Outside an Application context with verify_tenant_exists enabled, construction fails closed
+    //    unless explicitly opted out with `.without_tenant_existence_check()`.
+    let no_ctx = TenantedSseGuard::new(
+        "acme",
+        SseAccess::<()>::TenantWide,
+        SseGuardConfig::default(),
+        || async { Ok(SseAccess::TenantWide) },
+    )
+    .await;
+    assert!(
+        no_ctx.is_err(),
+        "verify_tenant_exists=true must fail closed when TenantManager is unavailable"
+    );
+
+    let mut opt_out = TenantedSseGuard::new(
+        "acme",
+        SseAccess::<()>::TenantWide,
+        SseGuardConfig::low_frequency().without_tenant_existence_check(),
+        || async { Ok(SseAccess::TenantWide) },
+    )
+    .await
+    .expect("explicit opt-out works without TenantManager");
+    assert!(opt_out.check(true).await);
 }

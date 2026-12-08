@@ -1405,15 +1405,56 @@ where
     ///
     /// Call this inside the HTTP handler (before moving into `EventStream::channel`) so the
     /// current application's [`TenantManager`] is captured for background tenant-existence checks.
+    ///
+    /// When `config.verify_tenant_exists` is `true` (the default):
+    /// - Fails closed with an error if no [`TenantManager`] is available.
+    /// - Immediately checks `exists_async(&tenant)` at construction time so a race with tenant
+    ///   deletion never forwards events during the initial `recheck_interval` window (marking the
+    ///   guard revoked with [`SseAccess::Denied`] if the tenant is already absent).
     pub async fn new(
         tenant: &str,
         initial: SseAccess<S>,
         config: SseGuardConfig,
         recheck: F,
     ) -> laravel::Result<Self> {
+        let manager = if config.verify_tenant_exists {
+            Some(resolve_manager().await?)
+        } else {
+            resolve_manager().await.ok()
+        };
+        Self::build_with_optional_manager(tenant, manager, initial, config, recheck).await
+    }
+
+    /// Construct a new SSE guard bound to an explicit [`TenantManager`] (useful outside an
+    /// `Application` context or in unit tests).
+    pub async fn new_with_manager(
+        manager: Arc<TenantManager>,
+        tenant: &str,
+        initial: SseAccess<S>,
+        config: SseGuardConfig,
+        recheck: F,
+    ) -> laravel::Result<Self> {
+        Self::build_with_optional_manager(tenant, Some(manager), initial, config, recheck).await
+    }
+
+    async fn build_with_optional_manager(
+        tenant: &str,
+        manager: Option<Arc<TenantManager>>,
+        mut initial: SseAccess<S>,
+        config: SseGuardConfig,
+        recheck: F,
+    ) -> laravel::Result<Self> {
         let tid = sanitize_tenant_id(tenant)?;
-        let manager = resolve_manager().await.ok();
-        let revoked = matches!(initial, SseAccess::Denied);
+        let mut revoked = matches!(initial, SseAccess::Denied);
+        if !revoked && config.verify_tenant_exists {
+            let Some(ref mgr) = manager else {
+                return Err(TenantedError::NotConfigured.into());
+            };
+            if !mgr.exists_async(&tid).await? {
+                revoked = true;
+                initial = SseAccess::Denied;
+            }
+        }
         Ok(Self {
             tenant: tid,
             manager,
@@ -1436,17 +1477,12 @@ where
         Self::new(&tid, initial, config, recheck).await
     }
 
-    /// Attach an explicit [`TenantManager`] (useful in unit tests outside an `Application` context).
-    pub fn with_manager(mut self, manager: Arc<TenantManager>) -> Self {
-        self.manager = Some(manager);
-        self
-    }
-
     /// Re-verify access if `force` is `true` (e.g. on heartbeat ticks), if
     /// `config.recheck_every_event` is `true`, or if `config.recheck_interval` has elapsed.
     ///
     /// Returns `true` if the stream remains authorized and `false` if the stream MUST terminate.
-    /// Fails closed on `SseAccess::Denied`, deleted tenants, or any re-check error.
+    /// Fails closed on `SseAccess::Denied`, deleted tenants, missing [`TenantManager`] when
+    /// `verify_tenant_exists` is enabled, or any re-check error.
     pub async fn check(&mut self, force: bool) -> bool {
         if self.revoked {
             return false;
@@ -1458,9 +1494,12 @@ where
             return true;
         }
 
-        if self.config.verify_tenant_exists
-            && let Some(ref mgr) = self.manager
-        {
+        if self.config.verify_tenant_exists {
+            let Some(ref mgr) = self.manager else {
+                self.revoked = true;
+                self.current = SseAccess::Denied;
+                return false;
+            };
             match mgr.exists_async(&self.tenant).await {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
