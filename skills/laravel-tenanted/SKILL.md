@@ -39,9 +39,11 @@ If the crate is not yet in `Cargo.toml`, fetch `https://tenanted.dev/llms.txt` (
 2. **Pin shared/central models explicitly:**
    - Any model stored in the central/landlord database (`User`, `Organization`, `OrganizationMembership`, billing/plans) **must** declare `#[model(connection = "central")]` and configure `.central_connection("central")` on `TenancyBuilder`.
    - When querying a central-only model or running code outside a tenant scope, use `#[model(connection = "central")]` or `laravel_tenanted::without_tenant(async { ... }).await`.
-3. **Never bypass fail-closed safety:**
+3. **Never bypass fail-closed safety (HTTP, Reverb, and SSE):**
    - `.with_tenancy()` / `.with_tenancy_using(...)` enables `require_tenant(true)` by default so queries outside a tenant scope error loudly (`NoTenant`). Keep it enabled.
    - Keep `.auto_create(false)` in production (default when `APP_ENV=production`) so bot traffic to random subdomains cannot create databases. Provision explicitly via `laravel_tenanted::create(&slug).await?` or `tenant:create <slug>`.
+   - **Reverb & sub-tenant broadcast channels:** Always use `laravel_tenanted::broadcast::private(...)` / `presence(...)` and `ch.tenanted_private(...)` / `ch.tenanted_presence(...)`. `TenantedBroadcastMiddleware` enforces fail-closed tenant scoping on `POST /broadcasting/auth` (including for `t.path_prefix(...)` apps). If your app also has resource-scoped users (e.g. site/project-scoped grants who can enter a tenant for one site only), **never** use `|| async { true }` on tenant-wide channels — check org-wide access in the channel handler or scope to per-resource channels.
+   - **Long-lived SSE streams (`EventStream`):** HTTP middleware authorizes only when the stream opens. Always wrap open SSE loops in `TenantedSseGuard` (`SseAccess::TenantWide` / `SseAccess::Scoped(...)` / `SseAccess::Denied`) so revoking grants, narrowing sub-tenant scopes, blocking a user, or deleting a tenant immediately narrows or terminates open connections.
 4. **Module-level migrations in `laravel-rust 0.2`:**
    - Always declare central migrations at module level: `laravel::db::migrations!(fn migrations = "database/migrations");`, then pass `.with_migrations(migrations())`.
 5. **Central auth / rate-limiters + tenanted cache:**
