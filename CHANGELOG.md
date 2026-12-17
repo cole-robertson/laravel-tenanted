@@ -2,6 +2,13 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.7.0] - 2026-12-16
+
+### Breaking Changes
+- **Upgraded to `laravel-rust 0.4`**:
+  - Bumped `laravel-rust` dependency requirement to `0.4` (supporting Precognition live validation with tenant-scoped `unique(...)`/`exists(...)` rules, `#[job(unique)]`, SQLite `BEGIN IMMEDIATE` transactions, and `with_where` / `eq_if_some` / `find_or_fail` query APIs).
+  - Updated `examples/deployable-saas` to `laravel-rust 0.4` with `.precognitive()` on `POST /api/invoices` and `#[job(unique)]` on `SendInvoiceReceipt`.
+
 ## [0.6.0] - 2026-12-08
 
 ### Breaking Changes

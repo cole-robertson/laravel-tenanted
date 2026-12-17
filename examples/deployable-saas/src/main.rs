@@ -56,8 +56,12 @@ pub struct SendInvoiceReceipt {
     pub invoice_id: i64,
 }
 
-#[job]
+#[job(unique)]
 impl SendInvoiceReceipt {
+    fn unique_id(&self) -> String {
+        self.invoice_id.to_string()
+    }
+
     fn middleware(&self) -> impl IntoMiddleware {
         TenantQueueMiddleware::required()
     }
@@ -380,7 +384,8 @@ fn main() -> ExitCode {
                     },
                 );
 
-                // Validated create — `unique(Invoice::label)` is automatically per-tenant!
+                // Validated create — `unique(Invoice::label)` is automatically per-tenant,
+                // and `.precognitive()` supports live field validation without inserting a row!
                 r.post(
                     "/api/invoices",
                     |tenant: Tenant, Valid(input): Valid<CreateInvoice>| async move {
@@ -397,7 +402,8 @@ fn main() -> ExitCode {
                             })),
                         ))
                     },
-                );
+                )
+                .precognitive();
 
                 // Dispatch background job (`TenantQueueMiddleware` restores tenant scope!)
                 r.post(

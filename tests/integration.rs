@@ -1331,3 +1331,80 @@ async fn create_index_builder_helper_creates_idempotent_covering_index() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn precognition_validates_tenant_scoped_unique_without_running_handler() {
+    let temp = TempTenants::new();
+    let cfg = temp.config();
+
+    let app = laravel::Application::configure()
+        .replace_env(Env::default())
+        .with_tenancy_using(move |t| {
+            t.database(cfg.url_template)
+                .header("X-Tenant")
+                .allow_public_tenants()
+                .create_table("invoices", |table| {
+                    table.id();
+                    table.string("label").unique();
+                    table.big_integer("cents");
+                });
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|r| {
+                r.post(
+                    "/invoices",
+                    |Valid(input): Valid<CreateInvoiceInput>| async move {
+                        let inv = create!(Invoice { ..input }).await?;
+                        Ok::<_, laravel::Error>(Json(inv))
+                    },
+                )
+                .precognitive();
+            });
+        })
+        .create();
+
+    app.scope(async || -> laravel::Result<()> {
+        laravel_tenanted::create("acme").await?;
+        laravel_tenanted::create("globex").await?;
+        laravel_tenanted::using_tenant("acme", async {
+            create!(Invoice {
+                label: "INV-001",
+                cents: 1000,
+            })
+            .await?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Duplicate label in acme fails live Precognition check with 422
+    app.post("/invoices")
+        .header("X-Tenant", "acme")
+        .precognitive()
+        .header("Precognition-Validate-Only", "label")
+        .json(serde_json::json!({ "label": "INV-001", "cents": 0 }))
+        .await
+        .assert_status(422);
+
+    // Same label in globex succeeds live Precognition check (204 + Precognition-Success: true)
+    // WITHOUT executing the handler or inserting a row into globex!
+    app.post("/invoices")
+        .header("X-Tenant", "globex")
+        .precognitive()
+        .header("Precognition-Validate-Only", "label")
+        .json(serde_json::json!({ "label": "INV-001", "cents": 0 }))
+        .await
+        .assert_successful_precognition();
+
+    // Confirm handler did not run during precognition
+    let globex_count: u64 = app
+        .scope(async || {
+            laravel_tenanted::using_tenant("globex", async { Invoice::query().count().await }).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(globex_count, 0);
+}
