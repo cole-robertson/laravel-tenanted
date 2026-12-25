@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use laravel::config::database::ConnectionConfig;
 use laravel::context::Context;
@@ -109,6 +110,18 @@ static CONTEXT_SCOPES: OnceLock<Mutex<HashMap<(u64, String), ContextScopeEntry>>
 static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_CTX_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const HIDDEN_CTX_ID_KEY: &str = "__laravel_tenanted_ctx_id";
+
+/// How long a connection to a LiteBucket tenant lives, instead of the framework's 30 minutes.
+///
+/// LiteBucket drops a database from memory when its last connection closes, and opening it again
+/// downloads the whole database, so a tenant in constant use was downloaded 48 times a day. It is
+/// not unlimited because opening it again is also what compares this process with the bucket.
+/// Unused connections still close after the framework's 10-minute `idle_timeout`.
+const LITEBUCKET_MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn is_litebucket_url(url: &str) -> bool {
+    url.contains("vfs=litebucket") || url.contains("vfs=s3ltx")
+}
 
 fn context_scopes() -> &'static Mutex<HashMap<(u64, String), ContextScopeEntry>> {
     CONTEXT_SCOPES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1071,13 +1084,16 @@ impl TenantManager {
                 }
                 let mut cc = ConnectionConfig::new(url.clone())
                     .max_connections(self.config.max_connections_per_tenant);
+                if is_litebucket_url(&url) {
+                    cc = cc.max_lifetime(LITEBUCKET_MAX_LIFETIME);
+                }
 
                 if !self.config.init_sql.is_empty() {
                     for &sql in &self.config.init_sql {
                         cc = cc.initialize(sql);
                     }
                 } else if url.starts_with("sqlite:") {
-                    if url.contains("vfs=litebucket") || url.contains("vfs=s3ltx") {
+                    if is_litebucket_url(&url) {
                         cc = cc
                             .initialize("PRAGMA busy_timeout = 15000")
                             .initialize("PRAGMA foreign_keys = ON");
@@ -1130,12 +1146,15 @@ impl TenantManager {
                         }
                         let mut cc = ConnectionConfig::new(url.clone())
                             .max_connections(self.config.max_connections_per_tenant);
+                        if is_litebucket_url(&url) {
+                            cc = cc.max_lifetime(LITEBUCKET_MAX_LIFETIME);
+                        }
                         if !self.config.init_sql.is_empty() {
                             for &sql in &self.config.init_sql {
                                 cc = cc.initialize(sql);
                             }
                         } else if url.starts_with("sqlite:") {
-                            if url.contains("vfs=litebucket") || url.contains("vfs=s3ltx") {
+                            if is_litebucket_url(&url) {
                                 cc = cc
                                     .initialize("PRAGMA busy_timeout = 15000")
                                     .initialize("PRAGMA foreign_keys = ON");

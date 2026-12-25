@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use laravel::config::Env;
 use laravel::config::cache::StoreConfig;
-use laravel::config::database::ConnectionConfig;
+use laravel::config::database::{ConnectionConfig, Database as DatabaseConfig};
+use laravel::db::DatabaseManager;
 use laravel::event::Event;
 use laravel::http::{Json, Request};
 use laravel::model::{create, model};
@@ -13,7 +14,7 @@ use laravel::validation::Valid;
 use laravel_tenanted::testing::TempTenants;
 use laravel_tenanted::{
     ResolveTenantMiddleware, Tenant, TenantConfig, TenantCreated, TenantDeleted, TenantEntered,
-    TenantEvicted, TenantExited, TenantMigrated, TenantQueueMiddleware, TenantedError,
+    TenantEvicted, TenantExited, TenantManager, TenantMigrated, TenantQueueMiddleware, TenantedError,
     TenantedServiceProvider, WithTenancy,
 };
 
@@ -1407,4 +1408,41 @@ async fn precognition_validates_tenant_scoped_unique_without_running_handler() {
         .await
         .unwrap();
     assert_eq!(globex_count, 0);
+}
+
+/// Closing a LiteBucket tenant's last connection throws the database away and the next request
+/// downloads all of it, so those connections outlive the framework's 30 minutes. Local SQLite
+/// tenants keep the framework's limits, and so do unused connections of either kind.
+#[tokio::test]
+async fn litebucket_tenants_outlive_the_framework_connection_lifetime() {
+    let temp = TempTenants::new();
+    let db = Arc::new(DatabaseManager::new(
+        &DatabaseConfig::from_env(&Env::default()),
+        ".",
+    ));
+    let limits = |name: &str| {
+        let config = db.configuration(name).unwrap();
+        (config.idle_timeout.map(|t| t.as_secs()), config.max_lifetime.map(|t| t.as_secs()))
+    };
+    let litebucket = || {
+        let mut config = temp.config();
+        config.url_template = "sqlite://tenants/{tenant}/main?mode=rwc&vfs=litebucket".into();
+        config
+    };
+
+    for (tenant, config, lifetime) in [
+        ("local", temp.config(), 30 * 60),
+        ("cloud", litebucket(), 24 * 60 * 60),
+        ("tuned", litebucket().init_sql("PRAGMA foreign_keys = ON"), 24 * 60 * 60),
+    ] {
+        let manager = TenantManager::new(Arc::clone(&db), config.auto_create(true));
+        manager.connection(tenant).await.unwrap();
+        let name = manager.connection_name(tenant).unwrap();
+        assert_eq!(limits(&name), (Some(10 * 60), Some(lifetime)), "{tenant}");
+
+        // Closed and asked for again.
+        manager.evict(tenant).unwrap();
+        manager.connection(tenant).await.unwrap();
+        assert_eq!(limits(&name), (Some(10 * 60), Some(lifetime)), "{tenant} reopened");
+    }
 }
