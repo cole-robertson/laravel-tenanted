@@ -116,8 +116,15 @@ const HIDDEN_CTX_ID_KEY: &str = "__laravel_tenanted_ctx_id";
 /// LiteBucket drops a database from memory when its last connection closes, and opening it again
 /// downloads the whole database, so a tenant in constant use was downloaded 48 times a day. It is
 /// not unlimited because opening it again is also what compares this process with the bucket.
-/// Unused connections still close after the framework's 10-minute `idle_timeout`.
 const LITEBUCKET_MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long an unused connection to a LiteBucket tenant stays open, instead of 10 minutes.
+///
+/// Batched commits are answered before they are uploaded. If the last connection closes while the
+/// bucket can't be reached, those commits are gone; if it stays open, they upload when the bucket is
+/// back. So this outlasts a usual outage. Keep it well below LiteBucket's retention (7 days): a
+/// database nobody has queried for longer than that must not still be open.
+const LITEBUCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 fn is_litebucket_url(url: &str) -> bool {
     url.contains("vfs=litebucket") || url.contains("vfs=s3ltx")
@@ -1085,7 +1092,9 @@ impl TenantManager {
                 let mut cc = ConnectionConfig::new(url.clone())
                     .max_connections(self.config.max_connections_per_tenant);
                 if is_litebucket_url(&url) {
-                    cc = cc.max_lifetime(LITEBUCKET_MAX_LIFETIME);
+                    cc = cc
+                        .max_lifetime(LITEBUCKET_MAX_LIFETIME)
+                        .idle_timeout(LITEBUCKET_IDLE_TIMEOUT);
                 }
 
                 if !self.config.init_sql.is_empty() {
@@ -1147,7 +1156,9 @@ impl TenantManager {
                         let mut cc = ConnectionConfig::new(url.clone())
                             .max_connections(self.config.max_connections_per_tenant);
                         if is_litebucket_url(&url) {
-                            cc = cc.max_lifetime(LITEBUCKET_MAX_LIFETIME);
+                            cc = cc
+                                .max_lifetime(LITEBUCKET_MAX_LIFETIME)
+                                .idle_timeout(LITEBUCKET_IDLE_TIMEOUT);
                         }
                         if !self.config.init_sql.is_empty() {
                             for &sql in &self.config.init_sql {

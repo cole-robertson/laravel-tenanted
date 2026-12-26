@@ -1410,11 +1410,11 @@ async fn precognition_validates_tenant_scoped_unique_without_running_handler() {
     assert_eq!(globex_count, 0);
 }
 
-/// Closing a LiteBucket tenant's last connection throws the database away and the next request
-/// downloads all of it, so those connections outlive the framework's 30 minutes. Local SQLite
-/// tenants keep the framework's limits, and so do unused connections of either kind.
+/// Closing a LiteBucket tenant's last connection throws the database away: the next request downloads
+/// all of it, and commits that a bucket outage kept from uploading are lost. So those connections
+/// outlive the framework's limits. Local SQLite tenants keep them.
 #[tokio::test]
-async fn litebucket_tenants_outlive_the_framework_connection_lifetime() {
+async fn litebucket_tenants_outlive_the_framework_connection_limits() {
     let temp = TempTenants::new();
     let db = Arc::new(DatabaseManager::new(
         &DatabaseConfig::from_env(&Env::default()),
@@ -1430,19 +1430,20 @@ async fn litebucket_tenants_outlive_the_framework_connection_lifetime() {
         config
     };
 
-    for (tenant, config, lifetime) in [
-        ("local", temp.config(), 30 * 60),
-        ("cloud", litebucket(), 24 * 60 * 60),
-        ("tuned", litebucket().init_sql("PRAGMA foreign_keys = ON"), 24 * 60 * 60),
+    let hours = |hours: u64| Some(hours * 60 * 60);
+    for (tenant, config, expected) in [
+        ("local", temp.config(), (Some(10 * 60), Some(30 * 60))),
+        ("cloud", litebucket(), (hours(4), hours(24))),
+        ("tuned", litebucket().init_sql("PRAGMA foreign_keys = ON"), (hours(4), hours(24))),
     ] {
         let manager = TenantManager::new(Arc::clone(&db), config.auto_create(true));
         manager.connection(tenant).await.unwrap();
         let name = manager.connection_name(tenant).unwrap();
-        assert_eq!(limits(&name), (Some(10 * 60), Some(lifetime)), "{tenant}");
+        assert_eq!(limits(&name), expected, "{tenant}");
 
         // Closed and asked for again.
         manager.evict(tenant).unwrap();
         manager.connection(tenant).await.unwrap();
-        assert_eq!(limits(&name), (Some(10 * 60), Some(lifetime)), "{tenant} reopened");
+        assert_eq!(limits(&name), expected, "{tenant} reopened");
     }
 }
