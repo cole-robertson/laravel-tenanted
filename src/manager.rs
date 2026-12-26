@@ -113,17 +113,23 @@ const HIDDEN_CTX_ID_KEY: &str = "__laravel_tenanted_ctx_id";
 
 /// How long a connection to a LiteBucket tenant lives, instead of the framework's 30 minutes.
 ///
-/// LiteBucket drops a database from memory when its last connection closes, and opening it again
-/// downloads the whole database, so a tenant in constant use was downloaded 48 times a day. It is
-/// not unlimited because opening it again is also what compares this process with the bucket.
+/// LiteBucket drops a database from memory when its last connection closes. Opening it again downloads
+/// the whole database. And if the bucket can't be reached at that moment, commits that were answered but
+/// not uploaded yet are gone. It is not unlimited because opening it again is also what compares this
+/// process with the bucket.
+///
+/// **This relies on exactly one long-lived process that writes**, so no second server and no deploy where
+/// the old and the new one overlap. With several, LiteBucket 0.3 can lose parts of a database in the bucket,
+/// and a process that keeps it open for a day doesn't notice. Short commands beside the one server are fine.
 const LITEBUCKET_MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long an unused connection to a LiteBucket tenant stays open, instead of 10 minutes.
 ///
-/// Batched commits are answered before they are uploaded. If the last connection closes while the
-/// bucket can't be reached, those commits are gone; if it stays open, they upload when the bucket is
-/// back. So this outlasts a usual outage. Keep it well below LiteBucket's retention (7 days): a
-/// database nobody has queried for longer than that must not still be open.
+/// So that a quiet tenant outlasts a usual outage of the bucket too. Anything that visits every tenant more
+/// often than this, such as an hourly job, keeps them all open until [`LITEBUCKET_MAX_LIFETIME`]. A
+/// database that was written to renews its write lease for as long as it is open, about 5,900 requests an
+/// hour. Keep both well below LiteBucket's retention (7 days): a database nobody has queried for longer than
+/// that must not still be open.
 const LITEBUCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 fn is_litebucket_url(url: &str) -> bool {
