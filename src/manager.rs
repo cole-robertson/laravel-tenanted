@@ -130,6 +130,9 @@ const LITEBUCKET_MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// database that was written to renews its write lease for as long as it is open, about 5,900 requests an
 /// hour. Keep both well below LiteBucket's retention (7 days): a database nobody has queried for longer than
 /// that must not still be open.
+///
+/// Once people edit many quiet tenants every day, 25 minutes is cheaper, because hourly visits then no longer keep
+/// them open. An outage of the bucket longer than that would then lose their last edits.
 const LITEBUCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 fn is_litebucket_url(url: &str) -> bool {
@@ -1060,6 +1063,36 @@ impl TenantManager {
         Ok(conn)
     }
 
+    fn connection_config(&self, url: &str) -> ConnectionConfig {
+        let mut cc = ConnectionConfig::new(url)
+            .max_connections(self.config.max_connections_per_tenant);
+        if is_litebucket_url(url) {
+            cc = cc
+                .max_lifetime(LITEBUCKET_MAX_LIFETIME)
+                .idle_timeout(LITEBUCKET_IDLE_TIMEOUT);
+        }
+
+        if !self.config.init_sql.is_empty() {
+            for &sql in &self.config.init_sql {
+                cc = cc.initialize(sql);
+            }
+        } else if url.starts_with("sqlite:") {
+            if is_litebucket_url(url) {
+                cc = cc
+                    .initialize("PRAGMA busy_timeout = 15000")
+                    .initialize("PRAGMA foreign_keys = ON");
+            } else {
+                // Set `busy_timeout` FIRST so `journal_mode = WAL` waits cleanly on busy locks!
+                cc = cc
+                    .initialize("PRAGMA busy_timeout = 5000")
+                    .initialize("PRAGMA journal_mode = WAL")
+                    .initialize("PRAGMA synchronous = NORMAL")
+                    .initialize("PRAGMA foreign_keys = ON");
+            }
+        }
+        cc
+    }
+
     /// Must be called while holding `self.lock_tenant(clean)`.
     ///
     /// Guarantees:
@@ -1095,33 +1128,7 @@ impl TenantManager {
                 if self.config.create_local_dirs {
                     ensure_local_sqlite_parent_dir(&url);
                 }
-                let mut cc = ConnectionConfig::new(url.clone())
-                    .max_connections(self.config.max_connections_per_tenant);
-                if is_litebucket_url(&url) {
-                    cc = cc
-                        .max_lifetime(LITEBUCKET_MAX_LIFETIME)
-                        .idle_timeout(LITEBUCKET_IDLE_TIMEOUT);
-                }
-
-                if !self.config.init_sql.is_empty() {
-                    for &sql in &self.config.init_sql {
-                        cc = cc.initialize(sql);
-                    }
-                } else if url.starts_with("sqlite:") {
-                    if is_litebucket_url(&url) {
-                        cc = cc
-                            .initialize("PRAGMA busy_timeout = 15000")
-                            .initialize("PRAGMA foreign_keys = ON");
-                    } else {
-                        // Set `busy_timeout` FIRST so `journal_mode = WAL` waits cleanly on busy locks!
-                        cc = cc
-                            .initialize("PRAGMA busy_timeout = 5000")
-                            .initialize("PRAGMA journal_mode = WAL")
-                            .initialize("PRAGMA synchronous = NORMAL")
-                            .initialize("PRAGMA foreign_keys = ON");
-                    }
-                }
-                Some(cc)
+                Some(self.connection_config(&url))
             }
         };
 
@@ -1159,31 +1166,7 @@ impl TenantManager {
                         if self.config.create_local_dirs {
                             ensure_local_sqlite_parent_dir(&url);
                         }
-                        let mut cc = ConnectionConfig::new(url.clone())
-                            .max_connections(self.config.max_connections_per_tenant);
-                        if is_litebucket_url(&url) {
-                            cc = cc
-                                .max_lifetime(LITEBUCKET_MAX_LIFETIME)
-                                .idle_timeout(LITEBUCKET_IDLE_TIMEOUT);
-                        }
-                        if !self.config.init_sql.is_empty() {
-                            for &sql in &self.config.init_sql {
-                                cc = cc.initialize(sql);
-                            }
-                        } else if url.starts_with("sqlite:") {
-                            if is_litebucket_url(&url) {
-                                cc = cc
-                                    .initialize("PRAGMA busy_timeout = 15000")
-                                    .initialize("PRAGMA foreign_keys = ON");
-                            } else {
-                                cc = cc
-                                    .initialize("PRAGMA busy_timeout = 5000")
-                                    .initialize("PRAGMA journal_mode = WAL")
-                                    .initialize("PRAGMA synchronous = NORMAL")
-                                    .initialize("PRAGMA foreign_keys = ON");
-                            }
-                        }
-                        cc
+                        self.connection_config(&url)
                     }
                 };
                 self.db.add_connection(conn_name.clone(), cc);
