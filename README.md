@@ -27,18 +27,18 @@ Inspired by Basecamp's `activerecord-tenanted` (*"Everybody Gets a Database"*) a
 ```toml
 # SQLite (default — ideal for local-first, VPS, Kamal, Fly.io, edge, or LiteBucket):
 [dependencies]
-laravel-tenanted = "0.5"
+laravel-tenanted = "0.8"
 
 # PostgreSQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.5", default-features = false, features = ["postgres"] }
+laravel-tenanted = { version = "0.8", default-features = false, features = ["postgres"] }
 
 # MySQL (without compiling SQLite):
 [dependencies]
-laravel-tenanted = { version = "0.5", default-features = false, features = ["mysql"] }
+laravel-tenanted = { version = "0.8", default-features = false, features = ["mysql"] }
 ```
 
-Requires `laravel-rust` `0.2+` and Rust `1.99+` (matching `laravel-rust`'s MSRV).
+Requires `laravel-rust` `0.7` and Rust `1.99+` (matching `laravel-rust`'s MSRV).
 
 ---
 
@@ -209,7 +209,7 @@ Read the full guides in [`docs/`](docs/):
 
 ## Deployable Example App
 
-See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.5"`.
+See **[`examples/deployable-saas/`](examples/deployable-saas/)** for a complete, standalone deployable multi-tenant SaaS app (interactive web playground UI + JSON API + `Dockerfile` + `fly.toml` + smoke test script) built directly on `laravel-tenanted = "0.8"`.
 
 For a minimal single-file example right inside this crate:
 

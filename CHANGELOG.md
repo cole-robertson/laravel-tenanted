@@ -2,6 +2,11 @@
 
 All notable changes to `laravel-tenanted` will be documented in this file.
 
+## [0.8.0] - 2026-12-28
+
+### Breaking Changes
+- **Upgraded to `laravel-rust 0.7`** (from 0.4). Nothing else has changed: apps on 0.7 can depend on this crate again without a branch.
+
 ## [0.7.0] - 2026-12-16
 
 ### Breaking Changes

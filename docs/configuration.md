@@ -100,8 +100,8 @@ LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.2", features = ["database-sqlite"] }
-laravel-tenanted = "0.2"
+laravel-rust = { version = "0.7", features = ["database-sqlite"] }
+laravel-tenanted = "0.8"
 laravel-litebucket = "0.4"
 ```
 
@@ -222,8 +222,8 @@ Application::configure()
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenanted = { version = "0.2", default-features = false, features = ["postgres"] }
+laravel-rust = { version = "0.7", features = ["database-postgres"] }
+laravel-tenanted = { version = "0.8", default-features = false, features = ["postgres"] }
 ```
 
 ```rust
